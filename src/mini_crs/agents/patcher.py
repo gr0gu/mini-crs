@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
+from typing import Any, Callable
 
 from pydantic import BaseModel, Field
 
@@ -188,6 +189,32 @@ def _build_user_prompt(
     return "\n".join(parts)
 
 
+def compact_messages_if_needed(
+    messages: list[dict[str, Any]],
+    prompt_tokens: int,
+    num_ctx: int,
+    threshold_ratio: float = 0.75,
+) -> bool:
+    """Trim older tool outputs when prompt usage approaches `num_ctx`."""
+    if num_ctx <= 0 or prompt_tokens < int(num_ctx * threshold_ratio):
+        return False
+    if len(messages) <= 6:
+        return False
+
+    compacted = False
+    cutoff = len(messages) - 4
+    for msg in messages[:cutoff]:
+        if msg.get("role") != "tool":
+            continue
+        content = str(msg.get("content") or "")
+        if len(content) <= 250 or content.startswith("[compacted tool output:"):
+            continue
+        omitted = len(content) - 200
+        msg["content"] = f"[compacted tool output: {content[:200]}... ({omitted} chars omitted)]"
+        compacted = True
+    return compacted
+
+
 def generate_patch(
     container: ManagedContainer,
     ollama_client: OllamaClient,
@@ -200,6 +227,7 @@ def generate_patch(
     previous_patch: str = "",
     retry_feedback: str = "",
     max_turns: int = 8,
+    log_fn: Callable[[str], None] | None = None,
 ) -> PatchAttemptResult:
     """Run the bounded tool-calling root-cause patch synthesis loop for one attempt."""
     start = time.monotonic()
@@ -209,7 +237,7 @@ def generate_patch(
     trace: list[TraceEvent] = []
 
     preloaded = _preload_stack_context(container, asan_report, effective_source)
-    messages: list[dict[str, object]] = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": _build_system_prompt(effective_source)},
         {
             "role": "user",
@@ -231,14 +259,21 @@ def generate_patch(
 
     for turn in range(1, max_turns + 1):
         turns_used = turn
+        if log_fn is not None:
+            log_fn(
+                f"[Stage 2] Attempt {attempt_index}, turn {turn}/{max_turns} -> calling {model.name}..."
+            )
+        turn_start = time.monotonic()
         try:
             resp = ollama_client.chat(
                 model=model,
-                messages=messages,  # type: ignore[arg-type]
+                messages=messages,
                 tools=toolset.schemas,
             )
         except OllamaError as exc:
             last_error = f"Ollama chat failed on turn {turn}: {exc}"
+            if log_fn is not None:
+                log_fn(f"[Stage 2] {last_error}")
             trace.append(
                 TraceEvent(
                     stage="patcher",
@@ -248,9 +283,17 @@ def generate_patch(
             )
             break
 
+        turn_dur = round(time.monotonic() - turn_start, 2)
         total_tokens += resp.total_tokens
         if resp.tokens_per_sec > 0:
             tok_samples.append(resp.tokens_per_sec)
+
+        tool_names = [tc.name for tc in resp.tool_calls]
+        if log_fn is not None:
+            log_fn(
+                f"[Stage 2] Turn {turn}/{max_turns} finished in {turn_dur:.1f}s "
+                f"({resp.total_tokens} tok, {resp.tokens_per_sec:.1f} tok/s, tools={tool_names or 'none'})"
+            )
 
         trace.append(
             TraceEvent(
@@ -261,11 +304,12 @@ def generate_patch(
                     "turn": turn,
                     "model": model.name,
                     "used_fallback_tools": resp.used_fallback_tools,
-                    "tool_calls": [tc.name for tc in resp.tool_calls],
+                    "tool_calls": tool_names,
                     "thinking": resp.thinking[:4000],
                     "content_preview": resp.content[:1200],
                     "tokens": resp.total_tokens,
                     "tokens_per_sec": resp.tokens_per_sec,
+                    "duration_sec": turn_dur,
                 },
             )
         )
@@ -307,6 +351,23 @@ def generate_patch(
                         "content": tool_output,
                     }
                 )
+            if compact_messages_if_needed(messages, resp.prompt_tokens, model.num_ctx):
+                if log_fn is not None:
+                    log_fn(
+                        f"[Stage 2] Compacted older tool outputs (prompt_tokens={resp.prompt_tokens}/{model.num_ctx})"
+                    )
+                trace.append(
+                    TraceEvent(
+                        stage="patcher",
+                        event="context_compacted",
+                        detail={
+                            "attempt": attempt_index,
+                            "turn": turn,
+                            "prompt_tokens": resp.prompt_tokens,
+                            "num_ctx": model.num_ctx,
+                        },
+                    )
+                )
             if turn == max_turns - 1:
                 messages.append(
                     {
@@ -325,6 +386,10 @@ def generate_patch(
             latest_path = workspace_dir / "fix.patch"
             attempt_path.write_text(patch_diff, encoding="utf-8")
             latest_path.write_text(patch_diff, encoding="utf-8")
+            if log_fn is not None:
+                log_fn(
+                    f"[Stage 2] Extracted unified diff ({len(patch_diff.splitlines())} lines) -> {latest_path.name}"
+                )
             trace.append(
                 TraceEvent(
                     stage="patcher",

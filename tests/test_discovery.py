@@ -137,7 +137,10 @@ def test_run_discovery_captures_poc_and_asan_report(tmp_path: Path) -> None:
         thinking_format="gemma4",
     )
 
+    seen_requests: list[dict[str, Any]] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(
             200,
             json={
@@ -168,7 +171,50 @@ def test_run_discovery_captures_poc_and_asan_report(tmp_path: Path) -> None:
     assert res.poc_found is True
     assert res.fuzz_binary == "/out/fuzz_dwarf"
     assert res.total_tokens == 110
+    assert seen_requests[0]["think"] is False
+    assert seen_requests[0]["options"]["num_predict"] == 1024
+    assert any("-rss_limit_mb=0" in c for c in ctr.commands)
     assert (tmp_path / "poc.bin").read_bytes() == b"\x7fELFCRASH"
     assert "heap-buffer-overflow" in (tmp_path / "asan_report.txt").read_text(encoding="utf-8")
     assert res.asan_report is not None
     assert res.asan_report.crash_type == "heap-buffer-overflow"
+
+
+def test_run_discovery_rejects_non_reproducible_oom_artifact(tmp_path: Path) -> None:
+    class _FalsePositiveOomContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            self.commands.append(cmd)
+            if "-artifact_prefix=/tmp/mini_crs_artifacts/" in cmd:
+                self.files["/tmp/mini_crs_artifacts/oom-49c4"] = b"zzmzmmm"
+                return ExecResult(exit_code=77, stderr="ERROR: libFuzzer: out-of-memory")
+            if "ls -1t /tmp/mini_crs_artifacts" in cmd:
+                return ExecResult(exit_code=0, stdout="oom-49c4\n")
+            if "/out/fuzz_dwarf /tmp/mini_crs_artifacts/oom-49c4" in cmd:
+                # Replays cleanly with exit 0 and no sanitizer error -> false positive!
+                return ExecResult(exit_code=0, stderr="Executed /tmp/mini_crs_artifacts/oom-49c4 in 16 ms")
+            return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
+
+    ctr = _FalsePositiveOomContainer()
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils-gdb",
+        docker_image="n132/arvo:47101-vul",
+        fuzz_timeout_sec=10,
+    )
+    res = run_discovery(
+        container=ctr,  # type: ignore[arg-type]
+        task=task,
+        workspace_dir=tmp_path,
+        skip_seed_llm=True,
+    )
+    assert res.poc_found is False
+    assert "non-reproducible" in res.error
+    assert not (tmp_path / "poc.bin").exists()
+    assert any(ev.event == "non_reproducible_artifact_ignored" for ev in res.trace)

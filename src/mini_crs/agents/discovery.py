@@ -9,7 +9,7 @@ import re
 import shlex
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import BaseModel, Field
 
@@ -51,6 +51,16 @@ _IGNORED_OUT_NAMES: frozenset[str] = frozenset(
     {"llvm-symbolizer", "sancov", "sanitizer_symbolizer"}
 )
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_SANITIZER_CRASH_RE = re.compile(
+    r"(ERROR:\s*(?:AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer|MemorySanitizer|libFuzzer)|"
+    r"SUMMARY:\s*(?:AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer|MemorySanitizer)|"
+    r"runtime error:)"
+)
+
+
+def _emit(log_fn: Callable[[str], None] | None, message: str) -> None:
+    if log_fn is not None:
+        log_fn(message)
 
 
 class StackFrame(BaseModel):
@@ -333,13 +343,22 @@ def _build_seed_generation_messages(harness_path: str, harness_code: str) -> lis
     ]
 
 
-def _pick_crash_artifact(filenames: list[str]) -> str:
+def _ordered_crash_artifacts(filenames: list[str]) -> list[str]:
     clean = [posixpath.basename(f.strip()) for f in filenames if f.strip()]
-    for prefix in ("crash-", "oom-", "timeout-", "leak-"):
+    ordered: list[str] = []
+    for prefix in ("crash-", "leak-", "timeout-", "oom-"):
         for name in clean:
-            if name.startswith(prefix):
-                return name
-    return clean[0] if clean else ""
+            if name.startswith(prefix) and name not in ordered:
+                ordered.append(name)
+    for name in clean:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def _pick_crash_artifact(filenames: list[str]) -> str:
+    ordered = _ordered_crash_artifacts(filenames)
+    return ordered[0] if ordered else ""
 
 
 def _seed_existing_corpus(
@@ -350,11 +369,12 @@ def _seed_existing_corpus(
     zip_path = f"{fuzz_binary}_seed_corpus.zip"
     cmd = (
         f"if [ -f {shlex.quote(zip_path)} ]; then "
-        "if command -v unzip >/dev/null 2>&1; then "
-        f"unzip -qq -o {shlex.quote(zip_path)} -d {shlex.quote(corpus_dir)} 2>/dev/null || true; "
-        "elif command -v python3 >/dev/null 2>&1; then "
+        "if command -v python3 >/dev/null 2>&1; then "
         f"python3 -c \"import zipfile; z=zipfile.ZipFile({zip_path!r}); "
         "[z.extract(m, " + repr(corpus_dir) + ") for m in z.infolist()[:50]]\" 2>/dev/null || true; "
+        "elif command -v unzip >/dev/null 2>&1; then "
+        f"unzip -Z1 {shlex.quote(zip_path)} 2>/dev/null | head -n 50 | "
+        f"xargs -r -d '\\n' unzip -qq -o {shlex.quote(zip_path)} -d {shlex.quote(corpus_dir)} 2>/dev/null || true; "
         "fi; "
         "fi; "
         f"ls -1 {shlex.quote(corpus_dir)} | wc -l"
@@ -375,6 +395,7 @@ def run_discovery(
     source_dir: str | None = None,
     fuzz_timeout_sec: int | None = None,
     skip_seed_llm: bool = False,
+    log_fn: Callable[[str], None] | None = None,
 ) -> DiscoveryResult:
     """Execute Stage 1: harness inspection, seed corpus prep, libFuzzer run, and PoC capture."""
     start = time.monotonic()
@@ -388,6 +409,7 @@ def run_discovery(
 
     try:
         fuzz_binary = discover_fuzz_binary(container, task)
+        _emit(log_fn, f"[Stage 1] Selected fuzz binary: {fuzz_binary}")
         trace.append(
             TraceEvent(
                 stage="discovery",
@@ -421,6 +443,7 @@ def run_discovery(
             end_line=160,
             source_root=effective_source,
         )
+        _emit(log_fn, f"[Stage 1] Inspected harness: {harness_path}")
         trace.append(
             TraceEvent(
                 stage="discovery",
@@ -439,15 +462,23 @@ def run_discovery(
 
     seed_pairs: list[tuple[str, bytes]] = []
     if not skip_seed_llm and ollama_client is not None and model is not None and harness_code:
+        _emit(log_fn, f"[Stage 1] Generating initial seeds with {model.name} (think=false)...")
         try:
             seed_resp = ollama_client.chat(
                 model=model,
                 messages=_build_seed_generation_messages(harness_path, harness_code),
+                think=False,
+                num_predict=1024,
             )
             total_tokens += seed_resp.total_tokens
             if seed_resp.tokens_per_sec > 0:
                 tok_samples.append(seed_resp.tokens_per_sec)
             seed_pairs = parse_seed_specs(seed_resp.content)
+            _emit(
+                log_fn,
+                f"[Stage 1] LLM generated {len(seed_pairs)} seed(s) "
+                f"({seed_resp.total_tokens} tok, {seed_resp.tokens_per_sec:.1f} tok/s)",
+            )
             trace.append(
                 TraceEvent(
                     stage="discovery",
@@ -461,6 +492,7 @@ def run_discovery(
                 )
             )
         except OllamaError as exc:
+            _emit(log_fn, f"[Stage 1] LLM seed generation fallback ({exc})")
             trace.append(
                 TraceEvent(
                     stage="discovery",
@@ -479,6 +511,7 @@ def run_discovery(
     if corpus_count <= 0:
         corpus_count = len(seed_pairs)
 
+    _emit(log_fn, f"[Stage 1] Running libFuzzer ({timeout_budget}s budget, {corpus_count} seed(s))...")
     dict_path = f"{fuzz_binary}.dict"
     dict_flag_cmd = (
         f"DICT_ARG=''; if [ -f {shlex.quote(dict_path)} ]; then "
@@ -486,9 +519,13 @@ def run_discovery(
         f"{shlex.quote(fuzz_binary)} {shlex.quote(corpus_dir)} "
         f"-artifact_prefix={artifacts_dir}/ "
         f"-max_total_time={timeout_budget} "
-        "-print_final_stats=1 -rss_limit_mb=4096 $DICT_ARG"
+        "-print_final_stats=1 -rss_limit_mb=0 $DICT_ARG"
     )
     fuzz_res = container.exec(dict_flag_cmd, timeout_sec=timeout_budget + 30)
+    _emit(
+        log_fn,
+        f"[Stage 1] libFuzzer finished in {fuzz_res.duration_sec:.1f}s (exit={fuzz_res.exit_code})",
+    )
     trace.append(
         TraceEvent(
             stage="discovery",
@@ -502,8 +539,8 @@ def run_discovery(
     )
 
     art_res = container.exec(f"ls -1t {shlex.quote(artifacts_dir)} 2>/dev/null || true", timeout_sec=10)
-    artifact_name = _pick_crash_artifact(art_res.stdout.splitlines())
-    if not artifact_name:
+    candidates = _ordered_crash_artifacts(art_res.stdout.splitlines())
+    if not candidates:
         return DiscoveryResult(
             poc_found=False,
             duration_sec=round(time.monotonic() - start, 3),
@@ -519,63 +556,102 @@ def run_discovery(
             ),
         )
 
-    artifact_container_path = f"{artifacts_dir}/{artifact_name}"
-    poc_host_path = workspace_dir / "poc.bin"
-    try:
-        poc_bytes = container.copy_file_from(artifact_container_path)
-        poc_host_path.write_bytes(poc_bytes)
-    except DockerSandboxError as exc:
+    fuzz_output = "\n".join(
+        part for part in (fuzz_res.stderr, fuzz_res.stdout) if part and part.strip()
+    ).strip()
+
+    for artifact_name in candidates[:5]:
+        artifact_container_path = f"{artifacts_dir}/{artifact_name}"
+        replay_res = container.exec(
+            f"{shlex.quote(fuzz_binary)} {shlex.quote(artifact_container_path)}",
+            timeout_sec=30,
+        )
+        replay_output = "\n".join(
+            part for part in (replay_res.stderr, replay_res.stdout) if part and part.strip()
+        ).strip()
+        reproduced = (
+            replay_res.timed_out
+            or replay_res.exit_code != 0
+            or bool(_SANITIZER_CRASH_RE.search(replay_output))
+        )
+        if not reproduced:
+            _emit(
+                log_fn,
+                f"[Stage 1] Ignoring non-reproducing artifact: {artifact_name} (exit=0, no sanitizer error)",
+            )
+            trace.append(
+                TraceEvent(
+                    stage="discovery",
+                    event="non_reproducible_artifact_ignored",
+                    detail={"artifact": artifact_container_path, "exit_code": replay_res.exit_code},
+                )
+            )
+            continue
+
+        poc_host_path = workspace_dir / "poc.bin"
+        try:
+            poc_bytes = container.copy_file_from(artifact_container_path)
+            poc_host_path.write_bytes(poc_bytes)
+        except DockerSandboxError as exc:
+            return DiscoveryResult(
+                poc_found=False,
+                duration_sec=round(time.monotonic() - start, 3),
+                fuzz_binary=fuzz_binary,
+                harness_path=harness_path,
+                seed_count=corpus_count,
+                total_tokens=total_tokens,
+                tokens_per_sec_samples=tok_samples,
+                trace=trace,
+                error=f"Failed copying crash artifact {artifact_container_path}: {exc}",
+            )
+
+        raw_report = replay_output if len(replay_output) >= 40 else (fuzz_output or replay_output)
+        asan_host_path = workspace_dir / "asan_report.txt"
+        asan_host_path.write_text(raw_report, encoding="utf-8")
+        parsed_report = parse_asan_report(raw_report)
+
+        _emit(
+            log_fn,
+            f"[Stage 1] Verified PoC: {artifact_name} ({len(poc_bytes)} bytes, crash={parsed_report.crash_type or 'unknown'})",
+        )
+        trace.append(
+            TraceEvent(
+                stage="discovery",
+                event="poc_captured",
+                detail={
+                    "artifact": artifact_container_path,
+                    "poc_bytes": len(poc_bytes),
+                    "crash_type": parsed_report.crash_type,
+                    "frames": len(parsed_report.frames),
+                },
+            )
+        )
+
         return DiscoveryResult(
-            poc_found=False,
+            poc_found=True,
             duration_sec=round(time.monotonic() - start, 3),
             fuzz_binary=fuzz_binary,
             harness_path=harness_path,
+            poc_host_path=str(poc_host_path),
+            poc_container_path=artifact_container_path,
+            asan_report=parsed_report,
             seed_count=corpus_count,
             total_tokens=total_tokens,
             tokens_per_sec_samples=tok_samples,
             trace=trace,
-            error=f"Failed copying crash artifact {artifact_container_path}: {exc}",
         )
-
-    replay_res = container.exec(
-        f"{shlex.quote(fuzz_binary)} {shlex.quote(artifact_container_path)}",
-        timeout_sec=30,
-    )
-    replay_output = "\n".join(
-        part for part in (replay_res.stderr, replay_res.stdout) if part and part.strip()
-    ).strip()
-    fuzz_output = "\n".join(
-        part for part in (fuzz_res.stderr, fuzz_res.stdout) if part and part.strip()
-    ).strip()
-    raw_report = replay_output if len(replay_output) >= 40 else (fuzz_output or replay_output)
-
-    asan_host_path = workspace_dir / "asan_report.txt"
-    asan_host_path.write_text(raw_report, encoding="utf-8")
-    parsed_report = parse_asan_report(raw_report)
-
-    trace.append(
-        TraceEvent(
-            stage="discovery",
-            event="poc_captured",
-            detail={
-                "artifact": artifact_container_path,
-                "poc_bytes": len(poc_bytes),
-                "crash_type": parsed_report.crash_type,
-                "frames": len(parsed_report.frames),
-            },
-        )
-    )
 
     return DiscoveryResult(
-        poc_found=True,
+        poc_found=False,
         duration_sec=round(time.monotonic() - start, 3),
         fuzz_binary=fuzz_binary,
         harness_path=harness_path,
-        poc_host_path=str(poc_host_path),
-        poc_container_path=artifact_container_path,
-        asan_report=parsed_report,
         seed_count=corpus_count,
         total_tokens=total_tokens,
         tokens_per_sec_samples=tok_samples,
         trace=trace,
+        error=(
+            f"Candidate artifact(s) {', '.join(candidates[:5])} exited cleanly on replay "
+            "(non-reproducible crash/OOM)"
+        ),
     )

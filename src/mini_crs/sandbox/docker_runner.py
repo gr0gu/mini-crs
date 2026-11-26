@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import posixpath
+import shlex
 import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -77,12 +78,26 @@ class ManagedContainer:
         command: str | list[str],
         workdir: str | None = None,
         env: dict[str, str] | None = None,
-        timeout_sec: int = 120,
+        timeout_sec: float | int = 120,
     ) -> ExecResult:
         """Execute a command in the container with ASan defaults and timeout enforcement."""
-        cmd: list[str] = (
-            ["/bin/bash", "-lc", command] if isinstance(command, str) else list(command)
-        )
+        container_timeout_active = isinstance(command, str) and timeout_sec >= 1
+        if container_timeout_active:
+            secs = max(1, int(timeout_sec))
+            wrapped = (
+                "if command -v timeout >/dev/null 2>&1; then "
+                f"timeout -k 5 {secs} /bin/bash -lc {shlex.quote(command)}; "
+                f"else {command}; fi"
+            )
+            cmd: list[str] = ["/bin/bash", "-lc", wrapped]
+            future_timeout = float(timeout_sec) + 10.0
+        elif isinstance(command, str):
+            cmd = ["/bin/bash", "-lc", command]
+            future_timeout = float(timeout_sec)
+        else:
+            cmd = list(command)
+            future_timeout = float(timeout_sec)
+
         merged_env: dict[str, str] = {"ASAN_OPTIONS": DEFAULT_ASAN_OPTIONS}
         merged_env.update(self._default_env)
         if env:
@@ -106,13 +121,14 @@ class ManagedContainer:
         executor = ThreadPoolExecutor(max_workers=1)
         future = executor.submit(_run)
         try:
-            exit_code, (out_bytes, err_bytes) = future.result(timeout=timeout_sec)
+            exit_code, (out_bytes, err_bytes) = future.result(timeout=future_timeout)
             duration = round(time.monotonic() - start, 3)
+            timed_out = container_timeout_active and exit_code == 124
             return ExecResult(
                 exit_code=exit_code,
                 stdout=_decode_stream(out_bytes),
                 stderr=_decode_stream(err_bytes),
-                timed_out=False,
+                timed_out=timed_out,
                 duration_sec=duration,
             )
         except FuturesTimeoutError:

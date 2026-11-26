@@ -164,10 +164,14 @@ def test_native_tool_chat_and_tok_per_sec() -> None:
             model=_gemma_spec(),
             messages=[{"role": "user", "content": "Inspect fuzz target"}],
             tools=SAMPLE_TOOLS,
+            think=False,
+            num_predict=512,
         )
 
     assert len(captured) == 1
     assert captured[0]["options"]["num_ctx"] == 32768
+    assert captured[0]["options"]["num_predict"] == 512
+    assert captured[0]["think"] is False
     assert captured[0]["tools"] == SAMPLE_TOOLS
     assert resp.used_fallback_tools is False
     assert resp.tool_calls[0].name == "read_file"
@@ -211,7 +215,9 @@ def test_xploiter_uses_prompt_json_fallback() -> None:
         )
 
     assert "tools" not in captured[0]
+    assert "think" not in captured[0]
     assert captured[0]["options"]["num_ctx"] == 16384
+    assert captured[0]["options"]["num_predict"] == 4096
     assert captured[0]["messages"][0]["role"] == "system"
     assert resp.used_fallback_tools is True
     assert len(resp.tool_calls) == 1

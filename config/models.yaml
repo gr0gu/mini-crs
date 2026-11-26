@@ -1,5 +1,5 @@
 ollama_host: "http://localhost:11434"
-default_timeout_sec: 300
+default_timeout_sec: 120
 
 # Optional per-stage model overrides (null = use the active run's model).
 # Example later: discovery: "gemma4:12b-mlx", patcher: "qwen3:30b"
@@ -14,6 +14,7 @@ models:
     arch_label: "12B MLX"
     runtime: "MLX"
     num_ctx: 32768
+    num_predict: 4096
     supports_native_tools: true
     thinking_format: "gemma4"
     temperature: 0.2
@@ -24,6 +25,7 @@ models:
     arch_label: "9.2GB Security"
     runtime: "GGUF"
     num_ctx: 16384
+    num_predict: 2048
     supports_native_tools: false
     thinking_format: "none"
     temperature: 0.2
@@ -35,6 +37,7 @@ models:
     arch_label: "26B-A4B MLX"
     runtime: "MLX"
     num_ctx: 32768
+    num_predict: 4096
     supports_native_tools: true
     thinking_format: "gemma4"
     temperature: 0.2
@@ -45,6 +48,7 @@ models:
     arch_label: "30B-A3B MoE"
     runtime: "GGUF"
     num_ctx: 32768
+    num_predict: 4096
     supports_native_tools: true
     thinking_format: "qwen3"
     temperature: 0.2

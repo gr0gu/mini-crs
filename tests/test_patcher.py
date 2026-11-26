@@ -9,7 +9,11 @@ from typing import Any
 import httpx
 
 from mini_crs.agents.discovery import AsanReport, StackFrame
-from mini_crs.agents.patcher import extract_unified_diff, generate_patch
+from mini_crs.agents.patcher import (
+    compact_messages_if_needed,
+    extract_unified_diff,
+    generate_patch,
+)
 from mini_crs.config import ModelSpec, TaskSpec
 from mini_crs.llm import OllamaClient
 from mini_crs.sandbox import ExecResult
@@ -207,3 +211,27 @@ def test_generate_patch_xploiter_fallback_and_retry_feedback(tmp_path: Path) -> 
     assert "tools" not in seen_payloads[0]
     assert "Build failed: implicit declaration" in seen_payloads[0]["messages"][1]["content"]
     assert "[TOOL_RESULT name=read_file]" in seen_payloads[1]["messages"][-1]["content"]
+
+
+def test_compact_messages_if_needed_trims_old_tool_outputs() -> None:
+    long_old = "A" * 500
+    long_recent = "B" * 500
+    messages = [
+        {"role": "system", "content": "System instructions"},
+        {"role": "user", "content": "Initial crash prompt"},
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "tool", "name": "read_file", "content": long_old},
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "tool", "name": "search_code", "content": long_recent},
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "user", "content": "Final reminder"},
+    ]
+    # Below 75% threshold -> no compaction
+    assert compact_messages_if_needed(messages, prompt_tokens=10_000, num_ctx=16384) is False
+    assert messages[3]["content"] == long_old
+
+    # At >= 75% threshold -> compacts older tool output, preserves system & recent tail
+    assert compact_messages_if_needed(messages, prompt_tokens=13_000, num_ctx=16384) is True
+    assert messages[0]["content"] == "System instructions"
+    assert messages[3]["content"].startswith("[compacted tool output: ")
+    assert messages[5]["content"] == long_recent

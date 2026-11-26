@@ -139,6 +139,20 @@ def test_start_container_sets_amd64_labels_and_cleans_up_on_exception() -> None:
     assert fake_ctr.removed is True
     assert fake_ctr.exec_calls[0]["environment"]["ASAN_OPTIONS"] == DEFAULT_ASAN_OPTIONS
     assert fake_ctr.exec_calls[0]["workdir"] == "/src"
+    assert "timeout -k 5 120" in " ".join(fake_ctr.exec_calls[0]["cmd"])
+
+
+def test_exec_container_exit_124_marks_timed_out() -> None:
+    client = _FakeDockerClient(existing_images={"img:latest"})
+    runner = DockerRunner(client=client)
+
+    with runner.start_container(image="img:latest", task_id="test") as container:
+        client.containers.created[0].exec_behavior = lambda *_: SimpleNamespace(
+            exit_code=124, output=(b"", b"")
+        )
+        res = container.exec("sleep 999", timeout_sec=5)
+        assert res.timed_out is True
+        assert res.exit_code == 124
 
 
 def test_exec_timeout_and_tar_copy_round_trip() -> None:

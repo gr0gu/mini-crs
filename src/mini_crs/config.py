@@ -26,8 +26,10 @@ class ModelSpec(BaseModel):
     arch_label: str
     runtime: Literal["MLX", "GGUF"] | str
     num_ctx: int = Field(gt=0)
+    num_predict: int = Field(default=4096, gt=0)
     supports_native_tools: bool = True
     thinking_format: Literal["none", "qwen3", "gemma4"] | str = "none"
+    think: bool | None = None
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     notes: str = ""
 
@@ -44,7 +46,7 @@ class ModelsConfig(BaseModel):
     """Top-level configuration loaded from config/models.yaml."""
 
     ollama_host: str = "http://localhost:11434"
-    default_timeout_sec: int = Field(default=300, gt=0)
+    default_timeout_sec: int = Field(default=120, gt=0)
     stage_models: StageModelsConfig = Field(default_factory=StageModelsConfig)
     models: list[ModelSpec] = Field(default_factory=list)
 

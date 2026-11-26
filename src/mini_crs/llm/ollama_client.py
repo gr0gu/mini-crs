@@ -355,6 +355,7 @@ class OllamaClient:
         tools: list[dict[str, Any]] | None = None,
         keep_alive: str | int | None = None,
         think: bool | None = None,
+        num_predict: int | None = None,
     ) -> ChatResponse:
         """Send a chat completion request with native tools or prompt-JSON fallback."""
         has_tools = bool(tools)
@@ -372,6 +373,7 @@ class OllamaClient:
                 tools=tools,
                 keep_alive=keep_alive,
                 think=think,
+                num_predict=num_predict,
             )
             try:
                 data = self._post_chat(payload)
@@ -386,6 +388,7 @@ class OllamaClient:
                         tools=None,
                         keep_alive=keep_alive,
                         think=think,
+                        num_predict=num_predict,
                     )
                     data = self._post_chat(fallback_payload)
                 else:
@@ -401,6 +404,7 @@ class OllamaClient:
                 tools=None,
                 keep_alive=keep_alive,
                 think=think,
+                num_predict=num_predict,
             )
             data = self._post_chat(payload)
 
@@ -417,13 +421,17 @@ class OllamaClient:
         tools: list[dict[str, Any]] | None,
         keep_alive: str | int | None,
         think: bool | None,
+        num_predict: int | None,
     ) -> dict[str, Any]:
+        effective_num_predict = num_predict if num_predict is not None else model.num_predict
+        effective_think = think if think is not None else model.think
         payload: dict[str, Any] = {
             "model": model.name,
             "messages": messages,
             "stream": False,
             "options": {
                 "num_ctx": model.num_ctx,
+                "num_predict": effective_num_predict,
                 "temperature": model.temperature,
             },
         }
@@ -431,8 +439,8 @@ class OllamaClient:
             payload["tools"] = tools
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
-        if think is not None:
-            payload["think"] = think
+        if effective_think is not None:
+            payload["think"] = effective_think
         return payload
 
     def _parse_chat_response(

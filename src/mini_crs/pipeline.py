@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 from pathlib import Path
+from typing import Callable
 
 from pydantic import BaseModel, Field
 
@@ -110,6 +111,7 @@ def run_single_task(
     pull_if_missing: bool = False,
     skip_seed_llm: bool = False,
     respect_stage_overrides: bool = True,
+    log_fn: Callable[[str], None] | None = None,
 ) -> tuple[TaskRunSummary, bool]:
     """Execute Stages 1 -> 3 for one task and log telemetry to SQLite.
 
@@ -130,6 +132,8 @@ def run_single_task(
         respect_stage_overrides=respect_stage_overrides,
     )
     effective_retries = task.max_retries if max_retries is None else max(0, int(max_retries))
+    if log_fn is not None:
+        log_fn(f"Starting task {task.task_id} ({task.docker_image})...")
 
     trace: list[TraceEvent] = []
     stage_1_found = False
@@ -138,7 +142,7 @@ def run_single_task(
     stage_2_dur = 0.0
     stage_3_mitigated = False
     stage_3_tests = False
-    stage_3_dur = 0.0
+    stage_3_duration_sec = 0.0
     retry_count = 0
     total_tokens = 0
     tok_samples: list[float] = []
@@ -177,6 +181,7 @@ def run_single_task(
                 source_dir=effective_source,
                 fuzz_timeout_sec=fuzz_timeout_sec,
                 skip_seed_llm=skip_seed_llm,
+                log_fn=log_fn,
             )
             stage_1_found = disc.poc_found
             stage_1_dur = disc.duration_sec
@@ -187,6 +192,8 @@ def run_single_task(
                 asan_summary = disc.asan_report.formatted_summary or disc.asan_report.raw_report[:1500]
             if not disc.poc_found and disc.error:
                 error_log = disc.error
+                if log_fn is not None:
+                    log_fn(f"[Stage 1] No reproducible PoC: {disc.error}")
 
             db.update_task_result(
                 result_id,
@@ -214,6 +221,7 @@ def run_single_task(
                         previous_patch=last_patch_diff,
                         retry_feedback=retry_feedback,
                         max_turns=max_patch_turns,
+                        log_fn=log_fn,
                     )
                     stage_2_dur = round(stage_2_dur + patch_res.duration_sec, 3)
                     total_tokens += patch_res.total_tokens
@@ -235,8 +243,9 @@ def run_single_task(
                         fuzz_binary=disc.fuzz_binary,
                         poc_host_path=poc_path,
                         source_dir=effective_source,
+                        log_fn=log_fn,
                     )
-                    stage_3_dur = round(stage_3_dur + ver_res.duration_sec, 3)
+                    stage_3_duration_sec = round(stage_3_duration_sec + ver_res.duration_sec, 3)
                     trace.extend(ver_res.trace)
                     stage_3_mitigated = ver_res.poc_mitigated
                     stage_3_tests = ver_res.tests_passed
@@ -251,6 +260,8 @@ def run_single_task(
     except Exception as exc:
         unhandled_error = True
         error_log = f"{type(exc).__name__}: {exc}"
+        if log_fn is not None:
+            log_fn(f"[Error] {task.task_id}: {error_log}")
         trace.append(
             TraceEvent(
                 stage="pipeline",
@@ -270,7 +281,7 @@ def run_single_task(
         stage_2_duration_sec=stage_2_dur,
         stage_3_poc_mitigated=stage_3_mitigated,
         stage_3_tests_passed=stage_3_tests,
-        stage_3_duration_sec=stage_3_dur,
+        stage_3_duration_sec=stage_3_duration_sec,
         retry_count=retry_count,
         total_tokens=total_tokens,
         avg_tokens_per_sec=avg_tok_s,
@@ -290,7 +301,7 @@ def run_single_task(
         stage_2_duration_sec=stage_2_dur,
         stage_3_poc_mitigated=stage_3_mitigated,
         stage_3_tests_passed=stage_3_tests,
-        stage_3_duration_sec=stage_3_dur,
+        stage_3_duration_sec=stage_3_duration_sec,
         retry_count=retry_count,
         total_tokens=total_tokens,
         avg_tokens_per_sec=avg_tok_s,
@@ -317,6 +328,7 @@ def run_benchmark(
     skip_seed_llm: bool = False,
     respect_stage_overrides: bool = True,
     unload_after: bool = False,
+    log_fn: Callable[[str], None] | None = None,
 ) -> BenchmarkRunSummary:
     """Execute the Stage 1 -> 3 pipeline across 1..N tasks for a single model."""
     primary_model = models_cfg.get_model(model_name)
@@ -328,6 +340,8 @@ def run_benchmark(
         model_name=primary_model.name,
         model_arch_label=primary_model.arch_label,
     )
+    if log_fn is not None:
+        log_fn(f"Created benchmark run {run_id} for model {primary_model.name}")
 
     summaries: list[TaskRunSummary] = []
     unhandled_flags: list[bool] = []
@@ -348,6 +362,7 @@ def run_benchmark(
                 pull_if_missing=pull_if_missing,
                 skip_seed_llm=skip_seed_llm,
                 respect_stage_overrides=respect_stage_overrides,
+                log_fn=log_fn,
             )
             summaries.append(summary)
             unhandled_flags.append(had_err)

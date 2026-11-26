@@ -7,6 +7,7 @@ import re
 import shlex
 import time
 from pathlib import Path
+from typing import Callable
 
 from pydantic import BaseModel, Field
 
@@ -168,6 +169,7 @@ def verify_patch(
     poc_host_path: Path,
     source_dir: str | None = None,
     poc_container_path: str = "/tmp/mini_crs_poc.bin",
+    log_fn: Callable[[str], None] | None = None,
 ) -> VerificationResult:
     """Apply patch, rebuild, verify PoC mitigation, and run native tests or corpus regression."""
     start = time.monotonic()
@@ -183,6 +185,8 @@ def verify_patch(
         source_dir=effective_source,
         repos=repos,
     )
+    if log_fn is not None:
+        log_fn(f"[Stage 3] Patch apply: {'OK' if applied else 'FAIL'} ({apply_detail.splitlines()[0] if apply_detail else ''})")
     trace.append(
         TraceEvent(
             stage="verifier",
@@ -200,12 +204,18 @@ def verify_patch(
         )
 
     # Rebuild target
+    if log_fn is not None:
+        log_fn(f"[Stage 3] Rebuilding via `{task.build_cmd}`...")
     build_res = container.exec(
         task.build_cmd,
         workdir=effective_source,
         timeout_sec=task.build_timeout_sec,
     )
     build_combined = "\n".join(p for p in (build_res.stdout, build_res.stderr) if p.strip())
+    if log_fn is not None:
+        log_fn(
+            f"[Stage 3] Rebuild finished in {build_res.duration_sec:.1f}s (exit={build_res.exit_code})"
+        )
     trace.append(
         TraceEvent(
             stage="verifier",
@@ -251,6 +261,10 @@ def verify_patch(
         or replay_res.exit_code != 0
         or _has_sanitizer_error(replay_res.stdout, replay_res.stderr)
     )
+    if log_fn is not None:
+        log_fn(
+            f"[Stage 3] PoC replay: {'MITIGATED' if not poc_crashed else 'STILL CRASHES'} (exit={replay_res.exit_code})"
+        )
     trace.append(
         TraceEvent(
             stage="verifier",
@@ -304,6 +318,10 @@ def verify_patch(
         or test_res.exit_code != 0
         or _has_sanitizer_error(test_res.stdout, test_res.stderr)
     )
+    if log_fn is not None:
+        log_fn(
+            f"[Stage 3] Regression tests ({test_mode}): {'PASS' if not tests_failed else 'FAIL'} (exit={test_res.exit_code})"
+        )
     trace.append(
         TraceEvent(
             stage="verifier",

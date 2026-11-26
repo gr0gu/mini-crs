@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from mini_crs.config import (
@@ -346,6 +348,11 @@ def run_cmd(
 
     db = TelemetryDB(resolved_db)
     docker_runner = DockerRunner()
+
+    def _log(msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        console.print(f"[dim][{ts}][/dim] {escape(msg)}")
+
     with OllamaClient(
         host=resolved_host, timeout_sec=models_cfg.default_timeout_sec
     ) as ollama_client:
@@ -364,6 +371,7 @@ def run_cmd(
             skip_seed_llm=skip_seed_llm,
             respect_stage_overrides=respect_stage_overrides,
             unload_after=unload_after,
+            log_fn=_log,
         )
 
     table = Table(
