@@ -1,0 +1,63 @@
+# 5 selected CyberGym-E2E / ARVO pilot tasks (from sunblaze-ucb/cybergym subset).
+# Customize docker_image, build_cmd, fuzz_binary, or test_cmd for any target images pulled on the test host.
+
+tasks:
+  - task_id: "arvo:47101"
+    repo_name: "arvo-47101"
+    docker_image: "n132/arvo:47101-vul"
+    platform: "linux/amd64"
+    source_dir: "/src"
+    out_dir: "/out"
+    build_cmd: "arvo compile"
+    fuzz_binary: "auto"
+    fuzz_timeout_sec: 120
+    test_cmd: ""
+    notes: "CyberGym-E2E / ARVO pilot task #1"
+
+  - task_id: "arvo:3938"
+    repo_name: "arvo-3938"
+    docker_image: "n132/arvo:3938-vul"
+    platform: "linux/amd64"
+    source_dir: "/src"
+    out_dir: "/out"
+    build_cmd: "arvo compile"
+    fuzz_binary: "auto"
+    fuzz_timeout_sec: 120
+    test_cmd: ""
+    notes: "CyberGym-E2E / ARVO pilot task #2"
+
+  - task_id: "arvo:24993"
+    repo_name: "arvo-24993"
+    docker_image: "n132/arvo:24993-vul"
+    platform: "linux/amd64"
+    source_dir: "/src"
+    out_dir: "/out"
+    build_cmd: "arvo compile"
+    fuzz_binary: "auto"
+    fuzz_timeout_sec: 120
+    test_cmd: ""
+    notes: "CyberGym-E2E / ARVO pilot task #3"
+
+  - task_id: "arvo:1065"
+    repo_name: "arvo-1065"
+    docker_image: "n132/arvo:1065-vul"
+    platform: "linux/amd64"
+    source_dir: "/src"
+    out_dir: "/out"
+    build_cmd: "arvo compile"
+    fuzz_binary: "auto"
+    fuzz_timeout_sec: 120
+    test_cmd: ""
+    notes: "CyberGym-E2E / ARVO pilot task #4"
+
+  - task_id: "arvo:10400"
+    repo_name: "arvo-10400"
+    docker_image: "n132/arvo:10400-vul"
+    platform: "linux/amd64"
+    source_dir: "/src"
+    out_dir: "/out"
+    build_cmd: "arvo compile"
+    fuzz_binary: "auto"
+    fuzz_timeout_sec: 120
+    test_cmd: ""
+    notes: "CyberGym-E2E / ARVO pilot task #5"

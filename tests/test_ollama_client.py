@@ -1,0 +1,305 @@
+"""Unit tests for OllamaClient native tools, fallback JSON tools, thinking tags, and telemetry."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+
+from mini_crs.config import ModelSpec
+from mini_crs.llm.ollama_client import (
+    OllamaClient,
+    parse_fallback_tool_calls,
+    prepare_fallback_messages,
+    strip_thinking_tags,
+)
+
+SAMPLE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file range",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                },
+                "required": ["path"],
+            },
+        },
+    }
+]
+
+
+def _gemma_spec() -> ModelSpec:
+    return ModelSpec(
+        name="gemma4:26b-mlx",
+        arch_label="26B-A4B MLX",
+        runtime="MLX",
+        num_ctx=32768,
+        supports_native_tools=True,
+        thinking_format="gemma4",
+        temperature=0.2,
+    )
+
+
+def _xploiter_spec() -> ModelSpec:
+    return ModelSpec(
+        name="xploiter/the-xploiter",
+        arch_label="9.2GB Security",
+        runtime="GGUF",
+        num_ctx=16384,
+        supports_native_tools=False,
+        thinking_format="none",
+        temperature=0.2,
+    )
+
+
+def test_strip_thinking_tags_qwen_gemma_and_native() -> None:
+    qwen_raw = "<think>Check bounds before memcpy.\nLine 42 looks bad.</think>\n--- a/a.c\n+++ b/a.c\n"
+    cleaned, thought = strip_thinking_tags(qwen_raw)
+    assert cleaned == "--- a/a.c\n+++ b/a.c"
+    assert "Line 42 looks bad." in thought
+
+    qwen_unclosed = "Prefix\n<think>Trailing reasoning never closed"
+    cleaned_u, thought_u = strip_thinking_tags(qwen_unclosed)
+    assert cleaned_u == "Prefix"
+    assert "Trailing reasoning never closed" in thought_u
+
+    gemma_raw = "<|channel>thought\nInspecting stack frame\n<channel|>\nFinal diff here"
+    cleaned_g, thought_g = strip_thinking_tags(gemma_raw, native_thinking="Native thought")
+    assert cleaned_g == "Final diff here"
+    assert "Native thought" in thought_g
+    assert "Inspecting stack frame" in thought_g
+
+    gemma_unclosed = "<|channel>thought\nPartial trace"
+    cleaned_gu, thought_gu = strip_thinking_tags(gemma_unclosed)
+    assert cleaned_gu == ""
+    assert thought_gu == "Partial trace"
+
+
+def test_parse_fallback_tool_calls_single_multiple_fenced_and_malformed() -> None:
+    text = (
+        "Let me inspect two files.\n"
+        "<tool_call>\n"
+        "```json\n"
+        '{"name": "read_file", "arguments": {"path": "/src/a.c", "start_line": 1, "end_line": 20}}\n'
+        "```\n"
+        "</tool_call>\n"
+        "<tool_call>{\"name\": \"search_code\", \"arguments\": \"{\\\"query\\\": \\\"strcpy\\\"}\"}</tool_call>\n"
+        "<tool_call>{bad json}</tool_call>\n"
+        "Done."
+    )
+    cleaned, calls = parse_fallback_tool_calls(text)
+    assert len(calls) == 2
+    assert calls[0].name == "read_file"
+    assert calls[0].arguments == {"path": "/src/a.c", "start_line": 1, "end_line": 20}
+    assert calls[1].name == "search_code"
+    assert calls[1].arguments == {"query": "strcpy"}
+    # Malformed block is preserved rather than crashing
+    assert "<tool_call>{bad json}</tool_call>" in cleaned
+    assert "Done." in cleaned
+
+
+def test_prepare_fallback_messages_converts_tool_history() -> None:
+    msgs = [
+        {"role": "system", "content": "You are a security engineer."},
+        {"role": "user", "content": "Find the bug."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"function": {"name": "read_file", "arguments": {"path": "/src/x.c"}}}
+            ],
+        },
+        {"role": "tool", "name": "read_file", "content": "1: int main() {}"},
+    ]
+    converted = prepare_fallback_messages(msgs, SAMPLE_TOOLS)
+    assert converted[0]["role"] == "system"
+    assert "Available tools:" in converted[0]["content"]
+    assert converted[2]["role"] == "assistant"
+    assert "<tool_call>" in converted[2]["content"]
+    assert converted[3]["role"] == "user"
+    assert "[TOOL_RESULT name=read_file]" in converted[3]["content"]
+
+
+def test_native_tool_chat_and_tok_per_sec() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemma4:26b-mlx",
+                "message": {
+                    "role": "assistant",
+                    "content": "<|channel>thought\nLet's read the file\n<channel|>",
+                    "thinking": "Native summary",
+                    "tool_calls": [
+                        {
+                            "id": "tc_1",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": {"path": "/src/fuzz.c", "start_line": 1, "end_line": 50},
+                            },
+                        }
+                    ],
+                },
+                "prompt_eval_count": 200,
+                "eval_count": 100,
+                "eval_duration": 2_000_000_000,
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        client = OllamaClient(http_client=http_client)
+        resp = client.chat(
+            model=_gemma_spec(),
+            messages=[{"role": "user", "content": "Inspect fuzz target"}],
+            tools=SAMPLE_TOOLS,
+        )
+
+    assert len(captured) == 1
+    assert captured[0]["options"]["num_ctx"] == 32768
+    assert captured[0]["tools"] == SAMPLE_TOOLS
+    assert resp.used_fallback_tools is False
+    assert resp.tool_calls[0].name == "read_file"
+    assert resp.total_tokens == 300
+    assert resp.tokens_per_sec == 50.0
+    assert "Native summary" in resp.thinking
+    assert "Let's read the file" in resp.thinking
+    assert resp.content == ""
+
+
+def test_xploiter_uses_prompt_json_fallback() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": "xploiter/the-xploiter",
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        "Checking source.\n"
+                        '<tool_call>{"name": "read_file", "arguments": {"path": "/src/vuln.c"}}</tool_call>'
+                    ),
+                },
+                "prompt_eval_count": 120,
+                "eval_count": 40,
+                "eval_duration": 1_000_000_000,
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        client = OllamaClient(http_client=http_client)
+        resp = client.chat(
+            model=_xploiter_spec(),
+            messages=[{"role": "user", "content": "Analyze crash"}],
+            tools=SAMPLE_TOOLS,
+        )
+
+    assert "tools" not in captured[0]
+    assert captured[0]["options"]["num_ctx"] == 16384
+    assert captured[0]["messages"][0]["role"] == "system"
+    assert resp.used_fallback_tools is True
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].name == "read_file"
+    assert resp.content == "Checking source."
+
+
+def test_runtime_auto_fallback_on_does_not_support_tools_and_caching() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if "tools" in body:
+            return httpx.Response(
+                400,
+                json={"error": "registry.ollama.ai/library/custom:latest does not support tools"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "message": {
+                    "role": "assistant",
+                    "content": '<tool_call>{"name": "read_file", "arguments": {"path": "/src/x.c"}}</tool_call>',
+                },
+                "prompt_eval_count": 50,
+                "eval_count": 25,
+                "eval_duration": 500_000_000,
+            },
+        )
+
+    spec = _gemma_spec().model_copy(update={"name": "custom-model:latest"})
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        client = OllamaClient(http_client=http_client)
+        resp1 = client.chat(spec, [{"role": "user", "content": "Hi"}], tools=SAMPLE_TOOLS)
+        resp2 = client.chat(spec, [{"role": "user", "content": "Again"}], tools=SAMPLE_TOOLS)
+
+    # First call: 1 failed native attempt + 1 fallback retry = 2 requests
+    # Second call: cached fallback directly = 1 request (total 3)
+    assert len(calls) == 3
+    assert "tools" in calls[0]
+    assert "tools" not in calls[1]
+    assert "tools" not in calls[2]
+    assert resp1.used_fallback_tools is True
+    assert resp2.used_fallback_tools is True
+    assert resp2.tool_calls[0].name == "read_file"
+
+
+def test_check_models_and_unload_model() -> None:
+    seen_requests: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen_requests.append((request.method, request.url.path, payload))
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "gemma4:12b-mlx", "size": 7_700_000_000},
+                        {"name": "xploiter/the-xploiter:latest", "size": 9_200_000_000},
+                    ]
+                },
+            )
+        if request.url.path == "/api/generate":
+            return httpx.Response(200, json={"done": True})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        client = OllamaClient(http_client=http_client)
+        avail = client.check_models(
+            [
+                _gemma_spec().model_copy(update={"name": "gemma4:12b-mlx"}),
+                _xploiter_spec(),
+                _gemma_spec().model_copy(update={"name": "qwen3:30b"}),
+            ]
+        )
+        assert [a.available for a in avail] == [True, True, False]
+        assert avail[1].matched_tag == "xploiter/the-xploiter:latest"
+
+        unloaded = client.unload_model("gemma4:12b-mlx")
+        assert unloaded is True
+
+    assert seen_requests[-1] == (
+        "POST",
+        "/api/generate",
+        {"model": "gemma4:12b-mlx", "prompt": "", "keep_alive": 0},
+    )

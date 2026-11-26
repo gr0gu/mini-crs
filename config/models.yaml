@@ -1,0 +1,39 @@
+ollama_host: "http://localhost:11434"
+default_timeout_sec: 300
+
+models:
+  - name: "gemma4:12b-mlx"
+    arch_label: "12B MLX"
+    runtime: "MLX"
+    num_ctx: 32768
+    supports_native_tools: true
+    thinking_format: "gemma4"
+    temperature: 0.2
+    notes: "Apple MLX native | 256K ctx | Generalist fast baseline"
+
+  - name: "xploiter/the-xploiter"
+    arch_label: "9.2GB Security"
+    runtime: "GGUF"
+    num_ctx: 16384
+    supports_native_tools: false
+    thinking_format: "none"
+    temperature: 0.2
+    notes: "Llama Q5_K_M | 16K ctx | Security-tuned specialist"
+
+  - name: "gemma4:26b-mlx"
+    arch_label: "26B-A4B MLX"
+    runtime: "MLX"
+    num_ctx: 32768
+    supports_native_tools: true
+    thinking_format: "gemma4"
+    temperature: 0.2
+    notes: "Apple MLX MoE (A4B) | 256K ctx | High-efficiency MLX reasoning"
+
+  - name: "qwen3:30b"
+    arch_label: "30B-A3B MoE"
+    runtime: "GGUF"
+    num_ctx: 32768
+    supports_native_tools: true
+    thinking_format: "qwen3"
+    temperature: 0.2
+    notes: "Qwen3 MoE (30.5B) | 32K+ ctx | High-capacity MoE reasoning"
