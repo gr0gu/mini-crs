@@ -1,0 +1,383 @@
+"""Single-process Stage 1 -> 3 benchmark pipeline orchestrator."""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from mini_crs.agents import (
+    TraceEvent,
+    generate_patch,
+    run_discovery,
+    verify_patch,
+)
+from mini_crs.config import (
+    ModelsConfig,
+    TaskSpec,
+    find_repo_root,
+)
+from mini_crs.db import TelemetryDB
+from mini_crs.llm import OllamaClient, OllamaError
+from mini_crs.sandbox import DockerRunner, ManagedContainer
+
+
+class TaskRunSummary(BaseModel):
+    """Telemetry summary for a single task inside a benchmark run."""
+
+    task_id: str
+    repo_name: str
+    workspace_dir: str
+    stage_1_poc_found: bool = False
+    stage_1_duration_sec: float = 0.0
+    stage_2_patch_generated: bool = False
+    stage_2_duration_sec: float = 0.0
+    stage_3_poc_mitigated: bool = False
+    stage_3_tests_passed: bool = False
+    stage_3_duration_sec: float = 0.0
+    retry_count: int = 0
+    total_tokens: int = 0
+    avg_tokens_per_sec: float = 0.0
+    asan_summary: str = ""
+    patch_diff: str = ""
+    error_log: str = ""
+
+
+class BenchmarkRunSummary(BaseModel):
+    """Summary for an entire benchmark run across 1..N tasks."""
+
+    run_id: str
+    model_name: str
+    model_arch_label: str
+    status: str
+    db_path: str
+    workspaces_dir: str
+    tasks: list[TaskRunSummary] = Field(default_factory=list)
+
+
+def sanitize_task_dir(task_id: str) -> str:
+    """Convert task IDs like `arvo:47101` into cross-platform directory names."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (task_id or "").strip()).strip("_")
+    return cleaned or "task"
+
+
+def resolve_effective_source_dir(
+    container: ManagedContainer,
+    configured_source_dir: str,
+) -> str:
+    """Verify configured source_dir inside container, with `/src` or `/srs` fallback."""
+    configured = (configured_source_dir or "/src").rstrip("/") or "/src"
+    candidates = [configured]
+    for fallback in ("/src", "/srs"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    checks = " ; ".join(
+        f"if [ -d {shlex.quote(path)} ]; then echo {shlex.quote(path)}; exit 0; fi"
+        for path in candidates
+    )
+    res = container.exec(checks, timeout_sec=10)
+    found = res.stdout.strip().splitlines()
+    if found and found[0].strip():
+        return found[0].strip()
+    return configured
+
+
+def _persist_trace(workspace_dir: Path, trace: list[TraceEvent]) -> str:
+    trace_payload = json.dumps(
+        [event.model_dump() for event in trace],
+        indent=2,
+    )
+    (workspace_dir / "agent_trace.json").write_text(trace_payload, encoding="utf-8")
+    return trace_payload
+
+
+def run_single_task(
+    *,
+    db: TelemetryDB,
+    run_id: str,
+    task: TaskSpec,
+    models_cfg: ModelsConfig,
+    primary_model_name: str,
+    ollama_client: OllamaClient,
+    docker_runner: DockerRunner,
+    workspaces_dir: Path,
+    max_retries: int | None = None,
+    fuzz_timeout_sec: int | None = None,
+    max_patch_turns: int = 8,
+    pull_if_missing: bool = False,
+    skip_seed_llm: bool = False,
+    respect_stage_overrides: bool = True,
+) -> tuple[TaskRunSummary, bool]:
+    """Execute Stages 1 -> 3 for one task and log telemetry to SQLite.
+
+    Returns `(summary, had_unhandled_error)`.
+    """
+    task_workspace = workspaces_dir / run_id / sanitize_task_dir(task.task_id)
+    task_workspace.mkdir(parents=True, exist_ok=True)
+    result_id = db.create_task_result(run_id, task.task_id, task.repo_name)
+
+    discovery_model = models_cfg.resolve_stage_model(
+        "discovery",
+        primary_model_name,
+        respect_stage_overrides=respect_stage_overrides,
+    )
+    patcher_model = models_cfg.resolve_stage_model(
+        "patcher",
+        primary_model_name,
+        respect_stage_overrides=respect_stage_overrides,
+    )
+    effective_retries = task.max_retries if max_retries is None else max(0, int(max_retries))
+
+    trace: list[TraceEvent] = []
+    stage_1_found = False
+    stage_1_dur = 0.0
+    stage_2_gen = False
+    stage_2_dur = 0.0
+    stage_3_mitigated = False
+    stage_3_tests = False
+    stage_3_dur = 0.0
+    retry_count = 0
+    total_tokens = 0
+    tok_samples: list[float] = []
+    asan_summary = ""
+    last_patch_diff = ""
+    error_log = ""
+    unhandled_error = False
+
+    try:
+        with docker_runner.start_container(
+            image=task.docker_image,
+            task_id=task.task_id,
+            platform=task.platform,
+            pull_if_missing=pull_if_missing,
+        ) as container:
+            effective_source = resolve_effective_source_dir(container, task.source_dir)
+            if effective_source != task.source_dir:
+                trace.append(
+                    TraceEvent(
+                        stage="pipeline",
+                        event="source_dir_resolved",
+                        detail={
+                            "configured": task.source_dir,
+                            "resolved": effective_source,
+                        },
+                    )
+                )
+
+            # Stage 1: Discovery
+            disc = run_discovery(
+                container=container,
+                task=task,
+                workspace_dir=task_workspace,
+                ollama_client=ollama_client,
+                model=discovery_model,
+                source_dir=effective_source,
+                fuzz_timeout_sec=fuzz_timeout_sec,
+                skip_seed_llm=skip_seed_llm,
+            )
+            stage_1_found = disc.poc_found
+            stage_1_dur = disc.duration_sec
+            total_tokens += disc.total_tokens
+            tok_samples.extend(disc.tokens_per_sec_samples)
+            trace.extend(disc.trace)
+            if disc.asan_report is not None:
+                asan_summary = disc.asan_report.formatted_summary or disc.asan_report.raw_report[:1500]
+            if not disc.poc_found and disc.error:
+                error_log = disc.error
+
+            db.update_task_result(
+                result_id,
+                stage_1_poc_found=stage_1_found,
+                stage_1_duration_sec=stage_1_dur,
+                asan_summary=asan_summary,
+                error_log=error_log,
+            )
+
+            # Stage 2 -> Stage 3 patch & verify loop
+            if disc.poc_found and disc.asan_report is not None:
+                retry_feedback = ""
+                poc_path = Path(disc.poc_host_path)
+                for attempt_idx in range(1, effective_retries + 2):
+                    retry_count = attempt_idx - 1
+                    patch_res = generate_patch(
+                        container=container,
+                        ollama_client=ollama_client,
+                        model=patcher_model,
+                        task=task,
+                        asan_report=disc.asan_report,
+                        workspace_dir=task_workspace,
+                        source_dir=effective_source,
+                        attempt_index=attempt_idx,
+                        previous_patch=last_patch_diff,
+                        retry_feedback=retry_feedback,
+                        max_turns=max_patch_turns,
+                    )
+                    stage_2_dur = round(stage_2_dur + patch_res.duration_sec, 3)
+                    total_tokens += patch_res.total_tokens
+                    tok_samples.extend(patch_res.tokens_per_sec_samples)
+                    trace.extend(patch_res.trace)
+
+                    if not patch_res.patch_generated:
+                        retry_feedback = patch_res.error
+                        error_log = patch_res.error
+                        continue
+
+                    stage_2_gen = True
+                    last_patch_diff = patch_res.patch_diff
+
+                    ver_res = verify_patch(
+                        container=container,
+                        task=task,
+                        patch_diff=patch_res.patch_diff,
+                        fuzz_binary=disc.fuzz_binary,
+                        poc_host_path=poc_path,
+                        source_dir=effective_source,
+                    )
+                    stage_3_dur = round(stage_3_dur + ver_res.duration_sec, 3)
+                    trace.extend(ver_res.trace)
+                    stage_3_mitigated = ver_res.poc_mitigated
+                    stage_3_tests = ver_res.tests_passed
+
+                    if ver_res.poc_mitigated and ver_res.tests_passed:
+                        error_log = ""
+                        break
+
+                    retry_feedback = ver_res.feedback
+                    error_log = ver_res.feedback
+
+    except Exception as exc:
+        unhandled_error = True
+        error_log = f"{type(exc).__name__}: {exc}"
+        trace.append(
+            TraceEvent(
+                stage="pipeline",
+                event="unhandled_exception",
+                detail={"error": error_log},
+            )
+        )
+
+    avg_tok_s = round(sum(tok_samples) / len(tok_samples), 2) if tok_samples else 0.0
+    trace_json = _persist_trace(task_workspace, trace)
+
+    db.update_task_result(
+        result_id,
+        stage_1_poc_found=stage_1_found,
+        stage_1_duration_sec=stage_1_dur,
+        stage_2_patch_generated=stage_2_gen,
+        stage_2_duration_sec=stage_2_dur,
+        stage_3_poc_mitigated=stage_3_mitigated,
+        stage_3_tests_passed=stage_3_tests,
+        stage_3_duration_sec=stage_3_dur,
+        retry_count=retry_count,
+        total_tokens=total_tokens,
+        avg_tokens_per_sec=avg_tok_s,
+        asan_summary=asan_summary,
+        patch_diff=last_patch_diff,
+        agent_trace=trace_json,
+        error_log=error_log,
+    )
+
+    summary = TaskRunSummary(
+        task_id=task.task_id,
+        repo_name=task.repo_name,
+        workspace_dir=str(task_workspace),
+        stage_1_poc_found=stage_1_found,
+        stage_1_duration_sec=stage_1_dur,
+        stage_2_patch_generated=stage_2_gen,
+        stage_2_duration_sec=stage_2_dur,
+        stage_3_poc_mitigated=stage_3_mitigated,
+        stage_3_tests_passed=stage_3_tests,
+        stage_3_duration_sec=stage_3_dur,
+        retry_count=retry_count,
+        total_tokens=total_tokens,
+        avg_tokens_per_sec=avg_tok_s,
+        asan_summary=asan_summary,
+        patch_diff=last_patch_diff,
+        error_log=error_log,
+    )
+    return summary, unhandled_error
+
+
+def run_benchmark(
+    *,
+    models_cfg: ModelsConfig,
+    tasks: list[TaskSpec],
+    model_name: str,
+    db: TelemetryDB,
+    ollama_client: OllamaClient,
+    docker_runner: DockerRunner,
+    workspaces_dir: Path | None = None,
+    max_retries: int | None = None,
+    fuzz_timeout_sec: int | None = None,
+    max_patch_turns: int = 8,
+    pull_if_missing: bool = False,
+    skip_seed_llm: bool = False,
+    respect_stage_overrides: bool = True,
+    unload_after: bool = False,
+) -> BenchmarkRunSummary:
+    """Execute the Stage 1 -> 3 pipeline across 1..N tasks for a single model."""
+    primary_model = models_cfg.get_model(model_name)
+    resolved_workspaces = (workspaces_dir or (find_repo_root() / "workspaces")).resolve()
+    resolved_workspaces.mkdir(parents=True, exist_ok=True)
+
+    db.init_schema()
+    run_id = db.create_run(
+        model_name=primary_model.name,
+        model_arch_label=primary_model.arch_label,
+    )
+
+    summaries: list[TaskRunSummary] = []
+    unhandled_flags: list[bool] = []
+    try:
+        for task in tasks:
+            summary, had_err = run_single_task(
+                db=db,
+                run_id=run_id,
+                task=task,
+                models_cfg=models_cfg,
+                primary_model_name=primary_model.name,
+                ollama_client=ollama_client,
+                docker_runner=docker_runner,
+                workspaces_dir=resolved_workspaces,
+                max_retries=max_retries,
+                fuzz_timeout_sec=fuzz_timeout_sec,
+                max_patch_turns=max_patch_turns,
+                pull_if_missing=pull_if_missing,
+                skip_seed_llm=skip_seed_llm,
+                respect_stage_overrides=respect_stage_overrides,
+            )
+            summaries.append(summary)
+            unhandled_flags.append(had_err)
+
+        final_status = "failed" if (summaries and all(unhandled_flags)) else "completed"
+        db.finish_run(run_id, status=final_status)
+    except Exception:
+        db.finish_run(run_id, status="failed")
+        raise
+    finally:
+        if unload_after:
+            models_to_unload = {primary_model.name}
+            if respect_stage_overrides:
+                for stage in ("discovery", "patcher", "verifier"):
+                    resolved = models_cfg.resolve_stage_model(
+                        stage, primary_model.name, respect_stage_overrides=True
+                    )
+                    models_to_unload.add(resolved.name)
+            for name in models_to_unload:
+                try:
+                    ollama_client.unload_model(name)
+                except OllamaError:
+                    pass
+
+    return BenchmarkRunSummary(
+        run_id=run_id,
+        model_name=primary_model.name,
+        model_arch_label=primary_model.arch_label,
+        status=final_status,
+        db_path=str(db.db_path),
+        workspaces_dir=str(resolved_workspaces / run_id),
+        tasks=summaries,
+    )

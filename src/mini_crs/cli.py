@@ -17,6 +17,7 @@ from mini_crs.config import (
 )
 from mini_crs.db import TelemetryDB
 from mini_crs.llm import OllamaClient, OllamaError
+from mini_crs.pipeline import run_benchmark
 from mini_crs.sandbox import DockerRunner, DockerSandboxError
 
 app = typer.Typer(
@@ -289,12 +290,125 @@ def run_cmd(
     tasks_config: Optional[Path] = typer.Option(
         None, "--tasks-config", help="Path to tasks_pilot.yaml"
     ),
+    db_path: Optional[Path] = typer.Option(None, "--db-path", help="Path to SQLite DB"),
+    ollama_host: Optional[str] = typer.Option(
+        None, "--ollama-host", help="Override Ollama API host URL"
+    ),
+    workspaces_dir: Optional[Path] = typer.Option(
+        None, "--workspaces-dir", help="Directory for per-run workspace artifacts"
+    ),
+    max_retries: Optional[int] = typer.Option(
+        None, "--max-retries", min=0, max=10, help="Override verify-retry attempts per task"
+    ),
+    fuzz_timeout: Optional[int] = typer.Option(
+        None, "--fuzz-timeout", min=1, help="Override Stage 1 libFuzzer timeout (seconds)"
+    ),
+    max_patch_turns: int = typer.Option(
+        8, "--max-patch-turns", min=1, max=20, help="Max LLM turns per patch synthesis attempt"
+    ),
+    pull: bool = typer.Option(
+        False, "--pull", help="Pull task Docker image if not present locally"
+    ),
+    skip_seed_llm: bool = typer.Option(
+        False, "--skip-seed-llm", help="Skip LLM seed generation in Stage 1"
+    ),
+    respect_stage_overrides: bool = typer.Option(
+        True,
+        "--respect-stage-overrides/--no-respect-stage-overrides",
+        help="Honor stage_models overrides from config/models.yaml",
+    ),
+    unload_after: bool = typer.Option(
+        False,
+        "--unload-after/--no-unload-after",
+        help="Unload Ollama model(s) with keep_alive=0 after run completes",
+    ),
 ) -> None:
-    """Run the Stage 1->3 pipeline for one model (implemented in Phases 2-3)."""
-    console.print(
-        f"[yellow]Pipeline execution for model={model}, task={task or 'all'} "
-        "will be implemented in Phases 2-3.[/yellow]"
+    """Run the Stage 1 -> 3 pipeline for one model across 1 or all pilot tasks."""
+    models_cfg = load_models_config(models_config)
+    tasks_cfg = load_tasks_config(tasks_config)
+    resolved_db = resolve_db_path(db_path)
+    resolved_host = resolve_ollama_host(models_cfg, ollama_host)
+
+    try:
+        target_model = models_cfg.get_model(model)
+    except KeyError as exc:
+        console.print(f"[red][FAIL][/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if task:
+        try:
+            selected_tasks = [tasks_cfg.get_task(task)]
+        except KeyError as exc:
+            console.print(f"[red][FAIL][/red] {exc}")
+            raise typer.Exit(code=1) from exc
+    else:
+        selected_tasks = tasks_cfg.tasks
+
+    db = TelemetryDB(resolved_db)
+    docker_runner = DockerRunner()
+    with OllamaClient(
+        host=resolved_host, timeout_sec=models_cfg.default_timeout_sec
+    ) as ollama_client:
+        summary = run_benchmark(
+            models_cfg=models_cfg,
+            tasks=selected_tasks,
+            model_name=target_model.name,
+            db=db,
+            ollama_client=ollama_client,
+            docker_runner=docker_runner,
+            workspaces_dir=workspaces_dir,
+            max_retries=max_retries,
+            fuzz_timeout_sec=fuzz_timeout,
+            max_patch_turns=max_patch_turns,
+            pull_if_missing=pull,
+            skip_seed_llm=skip_seed_llm,
+            respect_stage_overrides=respect_stage_overrides,
+            unload_after=unload_after,
+        )
+
+    table = Table(
+        title=f"Run {summary.run_id} | Model: {summary.model_name} ({summary.model_arch_label})"
     )
+    table.add_column("Task ID", style="bold cyan", no_wrap=True)
+    table.add_column("Stage 1 (PoC)")
+    table.add_column("Stage 2 (Patch)")
+    table.add_column("Stage 3 (Mitigated + Tests)")
+    table.add_column("Retries", justify="right")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Avg tok/s", justify="right")
+    table.add_column("Total Dur (s)", justify="right")
+
+    for item in summary.tasks:
+        s1 = "[green]PASS[/green]" if item.stage_1_poc_found else "[red]FAIL[/red]"
+        s2 = "[green]PASS[/green]" if item.stage_2_patch_generated else "[red]FAIL[/red]"
+        if item.stage_3_poc_mitigated and item.stage_3_tests_passed:
+            s3 = "[green]PASS[/green]"
+        elif item.stage_3_poc_mitigated:
+            s3 = "[yellow]TESTS FAIL[/yellow]"
+        else:
+            s3 = "[red]FAIL[/red]"
+        total_dur = round(
+            item.stage_1_duration_sec + item.stage_2_duration_sec + item.stage_3_duration_sec,
+            2,
+        )
+        table.add_row(
+            item.task_id,
+            s1,
+            s2,
+            s3,
+            str(item.retry_count),
+            str(item.total_tokens),
+            f"{item.avg_tokens_per_sec:.2f}",
+            f"{total_dur:.2f}",
+        )
+
+    console.print(table)
+    console.print(
+        f"Run ID: [bold]{summary.run_id}[/bold] | Status: {summary.status} | "
+        f"DB: {summary.db_path} | Workspaces: {summary.workspaces_dir}"
+    )
+    if summary.status == "failed":
+        raise typer.Exit(code=1)
 
 
 @app.command("sweep")

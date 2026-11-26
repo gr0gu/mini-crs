@@ -92,6 +92,9 @@ class TaskSpec(BaseModel):
     build_cmd: str = "arvo compile"
     fuzz_binary: str = "auto"
     fuzz_timeout_sec: int = Field(default=120, gt=0)
+    build_timeout_sec: int = Field(default=300, gt=0)
+    test_timeout_sec: int = Field(default=180, gt=0)
+    max_retries: int = Field(default=3, ge=0, le=10)
     test_cmd: str = ""
     notes: str = ""
 

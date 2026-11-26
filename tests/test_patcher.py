@@ -1,0 +1,209 @@
+"""Unit tests for Stage 2 Root-Cause Patcher Agent (diff extraction and tool-calling loops)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from mini_crs.agents.discovery import AsanReport, StackFrame
+from mini_crs.agents.patcher import extract_unified_diff, generate_patch
+from mini_crs.config import ModelSpec, TaskSpec
+from mini_crs.llm import OllamaClient
+from mini_crs.sandbox import ExecResult
+
+VALID_DIFF = """--- a/binutils/dwarf.c
++++ b/binutils/dwarf.c
+@@ -4708,6 +4708,8 @@ display_debug_lines_decoded (void)
++  if (data >= end)
++    return;
+   val = *data;
+"""
+
+
+def test_extract_unified_diff_fenced_raw_and_invalid() -> None:
+    fenced = f"Here is the root-cause fix:\n```diff\n{VALID_DIFF}```\nHope this helps."
+    assert extract_unified_diff(fenced) == VALID_DIFF
+
+    raw = f"Explanation:\n{VALID_DIFF}\nTrailing commentary that should be stripped."
+    assert extract_unified_diff(raw) == VALID_DIFF
+
+    assert extract_unified_diff("No patch here, just text.") is None
+    assert extract_unified_diff("--- a/x.c\n+++ b/x.c\nno hunk") is None
+
+
+class _PatcherFakeContainer:
+    def exec(
+        self,
+        command: str | list[str],
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: int = 120,
+    ) -> ExecResult:
+        cmd = command if isinstance(command, str) else " ".join(command)
+        if "awk -v s=" in cmd:
+            return ExecResult(exit_code=0, stdout="4708:   val = *data;")
+        if "command -v rg" in cmd:
+            return ExecResult(exit_code=0, stdout="/src/binutils/dwarf.c:4700:end = buf + len;")
+        return ExecResult(exit_code=0, stdout="")
+
+
+def test_generate_patch_native_tools_multi_turn(tmp_path: Path) -> None:
+    turn_counter = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        turn_counter["n"] += 1
+        if turn_counter["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gemma4:12b-mlx",
+                    "message": {
+                        "role": "assistant",
+                        "content": "<|channel>thought\nNeed to check end variable\n<channel|>",
+                        "tool_calls": [
+                            {
+                                "id": "tc1",
+                                "function": {
+                                    "name": "search_code",
+                                    "arguments": {"query": "end = buf"},
+                                },
+                            }
+                        ],
+                    },
+                    "prompt_eval_count": 100,
+                    "eval_count": 30,
+                    "eval_duration": 500_000_000,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemma4:12b-mlx",
+                "message": {
+                    "role": "assistant",
+                    "content": f"```diff\n{VALID_DIFF}```",
+                },
+                "prompt_eval_count": 140,
+                "eval_count": 50,
+                "eval_duration": 1_000_000_000,
+            },
+        )
+
+    asan = AsanReport(
+        crash_type="heap-buffer-overflow",
+        summary_line="AddressSanitizer: heap-buffer-overflow",
+        frames=[
+            StackFrame(
+                index=0,
+                function="display_debug_lines_decoded",
+                file_path="/src/binutils/dwarf.c",
+                line=4710,
+            )
+        ],
+        formatted_summary="Crash Type: heap-buffer-overflow",
+    )
+    model = ModelSpec(
+        name="gemma4:12b-mlx",
+        arch_label="12B MLX",
+        runtime="MLX",
+        num_ctx=32768,
+        supports_native_tools=True,
+        thinking_format="gemma4",
+    )
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils-gdb",
+        docker_image="n132/arvo:47101-vul",
+    )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        ollama = OllamaClient(http_client=http_client)
+        res = generate_patch(
+            container=_PatcherFakeContainer(),  # type: ignore[arg-type]
+            ollama_client=ollama,
+            model=model,
+            task=task,
+            asan_report=asan,
+            workspace_dir=tmp_path,
+        )
+
+    assert res.patch_generated is True
+    assert res.turns_used == 2
+    assert res.total_tokens == 320
+    assert res.patch_diff == VALID_DIFF
+    assert (tmp_path / "fix.patch").read_text(encoding="utf-8") == VALID_DIFF
+    assert (tmp_path / "fix_attempt_1.patch").exists()
+
+
+def test_generate_patch_xploiter_fallback_and_retry_feedback(tmp_path: Path) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "xploiter/the-xploiter:latest",
+                    "message": {
+                        "role": "assistant",
+                        "content": '<tool_call>{"name": "read_file", "arguments": {"path": "/src/binutils/dwarf.c", "start_line": 4700, "end_line": 4720}}</tool_call>',
+                    },
+                    "prompt_eval_count": 90,
+                    "eval_count": 20,
+                    "eval_duration": 500_000_000,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "xploiter/the-xploiter:latest",
+                "message": {
+                    "role": "assistant",
+                    "content": f"```diff\n{VALID_DIFF}```",
+                },
+                "prompt_eval_count": 120,
+                "eval_count": 40,
+                "eval_duration": 1_000_000_000,
+            },
+        )
+
+    asan = AsanReport(crash_type="heap-buffer-overflow", formatted_summary="overflow")
+    xploiter = ModelSpec(
+        name="xploiter/the-xploiter:latest",
+        arch_label="9.2GB Security",
+        runtime="GGUF",
+        num_ctx=16384,
+        supports_native_tools=False,
+        thinking_format="none",
+    )
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils-gdb",
+        docker_image="n132/arvo:47101-vul",
+    )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        ollama = OllamaClient(http_client=http_client)
+        res = generate_patch(
+            container=_PatcherFakeContainer(),  # type: ignore[arg-type]
+            ollama_client=ollama,
+            model=xploiter,
+            task=task,
+            asan_report=asan,
+            workspace_dir=tmp_path,
+            attempt_index=2,
+            previous_patch="--- a/old\n+++ b/old\n",
+            retry_feedback="Build failed: implicit declaration",
+        )
+
+    assert res.patch_generated is True
+    assert "tools" not in seen_payloads[0]
+    assert "Build failed: implicit declaration" in seen_payloads[0]["messages"][1]["content"]
+    assert "[TOOL_RESULT name=read_file]" in seen_payloads[1]["messages"][-1]["content"]
