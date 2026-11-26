@@ -386,3 +386,56 @@ def test_run_discovery_allocates_fuzz_budget_across_all_small_targets(tmp_path: 
     )
     assert res.poc_found is False
     assert executed_targets == ["elf_fuzzer", "pe_fuzzer", "rules_fuzzer"]
+
+
+def test_discovery_filters_afl_tools_and_runs_afl_driver(tmp_path: Path) -> None:
+    class _AflContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            self.commands.append(cmd)
+            if "find /out" in cmd:
+                return ExecResult(
+                    exit_code=0,
+                    stdout="/out/afl-fuzz\n/out/afl-showmap\n/out/file-fuzzer\n",
+                )
+            if "*_seed_corpus.zip" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            if "__AFL_DRIVER__" in cmd:
+                return ExecResult(exit_code=0, stdout="__AFL_DRIVER__\n")
+            if "if [ -f" in cmd and "mini_crs_afl_out" not in cmd:
+                return ExecResult(exit_code=0, stdout="/src/libheif/file_fuzzer.cc\n")
+            if "mini_crs_afl_out" in cmd:
+                self.files["/tmp/mini_crs_artifacts/crash-id:000000"] = b"HEIFCRASH"
+                return ExecResult(exit_code=0, duration_sec=2.5)
+            if "ls -1t /tmp/mini_crs_artifacts" in cmd:
+                return ExecResult(exit_code=0, stdout="crash-id:000000\n")
+            if "/out/file-fuzzer /tmp/mini_crs_artifacts/crash-id:000000" in cmd:
+                return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
+            return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
+
+    ctr = _AflContainer()
+    task = TaskSpec(
+        task_id="arvo:24993",
+        repo_name="libheif",
+        docker_image="n132/arvo:24993-vul",
+        fuzz_timeout_sec=30,
+    )
+    targets, _ = discover_fuzz_targets(ctr, task)  # type: ignore[arg-type]
+    assert targets == ["/out/file-fuzzer"]
+
+    res = run_discovery(
+        container=ctr,  # type: ignore[arg-type]
+        task=task,
+        workspace_dir=tmp_path,
+        skip_seed_llm=True,
+    )
+    assert res.poc_found is True
+    assert res.fuzz_binary == "/out/file-fuzzer"
+    assert (tmp_path / "poc.bin").read_bytes() == b"HEIFCRASH"
+    assert any(ev.detail.get("driver") == "afl" for ev in res.trace if ev.event == "libfuzzer_finished")

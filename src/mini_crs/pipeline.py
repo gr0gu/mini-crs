@@ -18,12 +18,13 @@ from mini_crs.agents import (
 )
 from mini_crs.config import (
     ModelsConfig,
+    ModelSpec,
     TaskSpec,
     find_repo_root,
 )
 from mini_crs.db import TelemetryDB
 from mini_crs.llm import OllamaClient, OllamaError
-from mini_crs.sandbox import DockerRunner, ManagedContainer
+from mini_crs.sandbox import DockerRunner, DockerSandboxError, ManagedContainer
 
 
 class TaskRunSummary(BaseModel):
@@ -57,6 +58,15 @@ class BenchmarkRunSummary(BaseModel):
     db_path: str
     workspaces_dir: str
     tasks: list[TaskRunSummary] = Field(default_factory=list)
+
+
+class SweepSummary(BaseModel):
+    """Summary across all models executed in a multi-model sweep."""
+
+    models: list[str] = Field(default_factory=list)
+    runs: list[BenchmarkRunSummary] = Field(default_factory=list)
+    db_path: str
+    workspaces_dir: str
 
 
 def sanitize_task_dir(task_id: str) -> str:
@@ -401,4 +411,101 @@ def run_benchmark(
         db_path=str(db.db_path),
         workspaces_dir=str(resolved_workspaces / run_id),
         tasks=summaries,
+    )
+
+
+def run_sweep(
+    *,
+    models_cfg: ModelsConfig,
+    tasks: list[TaskSpec],
+    db: TelemetryDB,
+    ollama_client: OllamaClient,
+    docker_runner: DockerRunner,
+    model_names: list[str] | None = None,
+    all_models: bool = False,
+    skip_missing_models: bool = False,
+    workspaces_dir: Path | None = None,
+    max_retries: int | None = None,
+    fuzz_timeout_sec: int | None = None,
+    max_patch_turns: int = 8,
+    pull_if_missing: bool = False,
+    skip_seed_llm: bool = False,
+    respect_stage_overrides: bool = False,
+    log_fn: Callable[[str], None] | None = None,
+) -> SweepSummary:
+    """Run pilot tasks sequentially across selected models with keep_alive=0 unloading & pruning."""
+    ok, ping_info = ollama_client.ping()
+    if not ok:
+        raise OllamaError(
+            f"Ollama unreachable at {ollama_client.host}: {ping_info}. "
+            "Start Ollama before running mini-crs sweep."
+        )
+
+    if model_names:
+        target_specs: list[ModelSpec] = [models_cfg.get_model(name) for name in model_names]
+    elif all_models:
+        target_specs = list(models_cfg.models)
+    else:
+        target_specs = list(models_cfg.active_models)
+
+    if not target_specs:
+        raise ValueError("No models selected for sweep (check enabled flags in config/models.yaml).")
+
+    availability = ollama_client.check_models(target_specs)
+    missing = [item.name for item in availability if not item.available]
+    if missing:
+        if skip_missing_models:
+            avail_set = {item.name for item in availability if item.available}
+            target_specs = [spec for spec in target_specs if spec.name in avail_set]
+            if log_fn is not None:
+                log_fn(f"[Sweep] Skipping missing Ollama model(s): {', '.join(missing)}")
+            if not target_specs:
+                raise OllamaError(f"All requested sweep models are missing in Ollama: {', '.join(missing)}")
+        else:
+            raise OllamaError(
+                f"Missing Ollama model(s): {', '.join(missing)}. "
+                "Pull them first or pass --skip-missing-models."
+            )
+
+    resolved_workspaces = (workspaces_dir or (find_repo_root() / "workspaces")).resolve()
+    resolved_workspaces.mkdir(parents=True, exist_ok=True)
+
+    runs: list[BenchmarkRunSummary] = []
+    for idx, spec in enumerate(target_specs, start=1):
+        if log_fn is not None:
+            log_fn(
+                f"[Sweep] === Model {idx}/{len(target_specs)}: {spec.name} ({spec.arch_label}) ==="
+            )
+        summary = run_benchmark(
+            models_cfg=models_cfg,
+            tasks=tasks,
+            model_name=spec.name,
+            db=db,
+            ollama_client=ollama_client,
+            docker_runner=docker_runner,
+            workspaces_dir=resolved_workspaces,
+            max_retries=max_retries,
+            fuzz_timeout_sec=fuzz_timeout_sec,
+            max_patch_turns=max_patch_turns,
+            pull_if_missing=pull_if_missing,
+            skip_seed_llm=skip_seed_llm,
+            respect_stage_overrides=respect_stage_overrides,
+            unload_after=True,
+            log_fn=log_fn,
+        )
+        runs.append(summary)
+
+        try:
+            pruned = docker_runner.prune_containers()
+            if pruned and log_fn is not None:
+                log_fn(f"[Sweep] Pruned {pruned} leftover sandbox container(s).")
+        except DockerSandboxError as exc:
+            if log_fn is not None:
+                log_fn(f"[Sweep] Warning: container prune failed: {exc}")
+
+    return SweepSummary(
+        models=[spec.name for spec in target_specs],
+        runs=runs,
+        db_path=str(db.db_path),
+        workspaces_dir=str(resolved_workspaces),
     )

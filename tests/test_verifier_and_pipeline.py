@@ -14,7 +14,7 @@ from mini_crs.cli import app
 from mini_crs.config import ModelsConfig, ModelSpec, TaskSpec
 from mini_crs.db import TelemetryDB
 from mini_crs.llm import OllamaClient
-from mini_crs.pipeline import run_benchmark, sanitize_task_dir
+from mini_crs.pipeline import run_benchmark, run_sweep, sanitize_task_dir
 from mini_crs.sandbox import ExecResult
 
 SAMPLE_PATCH = """--- a/src/foo.c
@@ -210,6 +210,10 @@ class _FakeDockerRunner:
         self.last_container = _EndToEndFakeContainer()
         return self.last_container
 
+    def prune_containers(self) -> int:
+        self.prune_calls = getattr(self, "prune_calls", 0) + 1
+        return 1
+
 
 def test_run_benchmark_retries_once_then_passes_and_persists_db(tmp_path: Path) -> None:
     models_cfg = ModelsConfig(
@@ -347,3 +351,130 @@ def test_cli_run_executes_pipeline(tmp_path: Path, monkeypatch: Any) -> None:
     assert res.exit_code == 0, res.output
     assert "arvo:47101" in res.stdout
     assert "PASS" in res.stdout
+
+
+def test_run_sweep_unloads_models_and_prunes_containers(tmp_path: Path, monkeypatch: Any) -> None:
+    models_cfg = ModelsConfig(
+        models=[
+            ModelSpec(
+                name="gemma4:12b-mlx",
+                enabled=True,
+                arch_label="12B MLX",
+                runtime="MLX",
+                num_ctx=32768,
+                supports_native_tools=True,
+                thinking_format="gemma4",
+            ),
+            ModelSpec(
+                name="xploiter/the-xploiter:latest",
+                enabled=True,
+                arch_label="9.2GB Security",
+                runtime="GGUF",
+                num_ctx=16384,
+                supports_native_tools=False,
+                thinking_format="none",
+            ),
+            ModelSpec(
+                name="qwen3:30b",
+                enabled=False,
+                arch_label="30B-A3B MoE",
+                runtime="GGUF",
+                num_ctx=32768,
+            ),
+        ]
+    )
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="arvo-47101",
+        docker_image="n132/arvo:47101-vul",
+        fuzz_timeout_sec=5,
+    )
+
+    unloaded: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "gemma4:12b-mlx"},
+                        {"name": "xploiter/the-xploiter:latest"},
+                    ]
+                },
+            )
+        if request.url.path == "/api/generate":
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("keep_alive") == 0:
+                unloaded.append(body["model"])
+            return httpx.Response(200, json={"done": True})
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.40.18"})
+        return httpx.Response(
+            200,
+            json={
+                "model": "mock",
+                "message": {"role": "assistant", "content": f"```diff\n{SAMPLE_PATCH}```"},
+                "prompt_eval_count": 50,
+                "eval_count": 20,
+                "eval_duration": 500_000_000,
+            },
+        )
+
+    db = TelemetryDB(tmp_path / "sweep.db")
+    fake_docker = _FakeDockerRunner()
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        ollama = OllamaClient(http_client=http_client)
+        sweep_res = run_sweep(
+            models_cfg=models_cfg,
+            tasks=[task],
+            db=db,
+            ollama_client=ollama,
+            docker_runner=fake_docker,  # type: ignore[arg-type]
+            workspaces_dir=tmp_path / "ws",
+            skip_seed_llm=True,
+        )
+
+    assert sweep_res.models == ["gemma4:12b-mlx", "xploiter/the-xploiter:latest"]
+    assert len(sweep_res.runs) == 2
+    assert unloaded == ["gemma4:12b-mlx", "xploiter/the-xploiter:latest"]
+    assert getattr(fake_docker, "prune_calls", 0) == 2
+    assert len(db.list_runs()) == 2
+
+    # Verify CLI `sweep` runs cleanly with monkeypatched clients
+    runner = CliRunner()
+
+    class _MockOllamaSweep:
+        def __init__(self, **_: Any) -> None:
+            self._inner = OllamaClient(
+                http_client=httpx.Client(
+                    base_url="http://localhost:11434",
+                    transport=httpx.MockTransport(handler),
+                )
+            )
+
+        def __enter__(self) -> OllamaClient:
+            return self._inner
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
+    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllamaSweep)
+
+    cli_res = runner.invoke(
+        app,
+        [
+            "sweep",
+            "--task",
+            "arvo:47101",
+            "--db-path",
+            str(tmp_path / "cli_sweep.db"),
+            "--workspaces-dir",
+            str(tmp_path / "cli_ws"),
+            "--skip-seed-llm",
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    assert "Sweep Comparison Summary" in cli_res.stdout

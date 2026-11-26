@@ -11,7 +11,7 @@ from typing import Callable
 
 from pydantic import BaseModel, Field
 
-from mini_crs.agents.discovery import TraceEvent
+from mini_crs.agents.discovery import TraceEvent, is_afl_driver_binary
 from mini_crs.config import TaskSpec
 from mini_crs.sandbox import DockerSandboxError, ManagedContainer
 
@@ -296,17 +296,25 @@ def verify_patch(
             timeout_sec=task.test_timeout_sec,
         )
     else:
-        test_mode = "corpus_regression"
         corpus_dir = "/tmp/mini_crs_corpus"
         q_fuzz = shlex.quote(fuzz_binary)
         q_corpus = shlex.quote(corpus_dir)
-        reg_cmd = (
-            f"if [ -d {q_corpus} ] && [ -n \"$(ls -A {q_corpus} 2>/dev/null)\" ]; then "
-            f"{q_fuzz} -runs=0 {q_corpus}; "
-            "else "
-            f"{q_fuzz} -runs=10; "
-            "fi"
-        )
+        if is_afl_driver_binary(container, fuzz_binary):
+            test_mode = "afl_corpus_regression"
+            reg_cmd = (
+                f"if [ -d {q_corpus} ] && [ -n \"$(ls -A {q_corpus} 2>/dev/null)\" ]; then "
+                f"for f in {q_corpus}/*; do [ -f \"$f\" ] && {q_fuzz} \"$f\" || exit $?; done; "
+                "fi"
+            )
+        else:
+            test_mode = "corpus_regression"
+            reg_cmd = (
+                f"if [ -d {q_corpus} ] && [ -n \"$(ls -A {q_corpus} 2>/dev/null)\" ]; then "
+                f"{q_fuzz} -runs=0 {q_corpus}; "
+                "else "
+                f"{q_fuzz} -runs=10; "
+                "fi"
+            )
         test_res = container.exec(
             reg_cmd,
             timeout_sec=min(task.test_timeout_sec, 60),

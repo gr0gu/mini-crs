@@ -86,13 +86,13 @@ class ManagedContainer:
             secs = max(1, int(timeout_sec))
             wrapped = (
                 "if command -v timeout >/dev/null 2>&1; then "
-                f"timeout -k 5 {secs} /bin/bash -lc {shlex.quote(command)}; "
+                f"timeout -k 5 {secs} /bin/bash -c {shlex.quote(command)}; "
                 f"else {command}; fi"
             )
-            cmd: list[str] = ["/bin/bash", "-lc", wrapped]
+            cmd: list[str] = ["/bin/bash", "-c", wrapped]
             future_timeout = float(timeout_sec) + 10.0
         elif isinstance(command, str):
-            cmd = ["/bin/bash", "-lc", command]
+            cmd = ["/bin/bash", "-c", command]
             future_timeout = float(timeout_sec)
         else:
             cmd = list(command)

@@ -19,7 +19,7 @@ from mini_crs.config import (
 )
 from mini_crs.db import TelemetryDB
 from mini_crs.llm import OllamaClient, OllamaError
-from mini_crs.pipeline import run_benchmark
+from mini_crs.pipeline import run_benchmark, run_sweep
 from mini_crs.sandbox import DockerRunner, DockerSandboxError
 
 app = typer.Typer(
@@ -433,17 +433,146 @@ def run_cmd(
 
 @app.command("sweep")
 def sweep_cmd(
+    model: Optional[list[str]] = typer.Option(
+        None, "--model", help="Specific model(s) to sweep (repeatable; defaults to enabled models)"
+    ),
+    all_models: bool = typer.Option(
+        False, "--all-models", help="Include staged/disabled models in sweep"
+    ),
+    skip_missing_models: bool = typer.Option(
+        False, "--skip-missing-models", help="Skip models not pulled in Ollama instead of failing"
+    ),
+    task: Optional[str] = typer.Option(None, "--task", help="Optional single task_id to sweep"),
     models_config: Optional[Path] = typer.Option(
         None, "--models-config", help="Path to models.yaml"
     ),
     tasks_config: Optional[Path] = typer.Option(
         None, "--tasks-config", help="Path to tasks_pilot.yaml"
     ),
+    db_path: Optional[Path] = typer.Option(None, "--db-path", help="Path to SQLite DB"),
+    ollama_host: Optional[str] = typer.Option(
+        None, "--ollama-host", help="Override Ollama API host URL"
+    ),
+    workspaces_dir: Optional[Path] = typer.Option(
+        None, "--workspaces-dir", help="Directory for per-run workspace artifacts"
+    ),
+    max_retries: Optional[int] = typer.Option(
+        None, "--max-retries", min=0, max=10, help="Override verify-retry attempts per task"
+    ),
+    fuzz_timeout: Optional[int] = typer.Option(
+        None, "--fuzz-timeout", min=1, help="Override Stage 1 fuzzer timeout (seconds)"
+    ),
+    fuzz_binary: Optional[str] = typer.Option(
+        None, "--fuzz-binary", help="Override target fuzz binary name/path in /out"
+    ),
+    max_patch_turns: int = typer.Option(
+        8, "--max-patch-turns", min=1, max=20, help="Max LLM turns per patch synthesis attempt"
+    ),
+    pull: bool = typer.Option(
+        False, "--pull", help="Pull task Docker images if not present locally"
+    ),
+    skip_seed_llm: bool = typer.Option(
+        False, "--skip-seed-llm", help="Skip LLM seed generation in Stage 1"
+    ),
+    respect_stage_overrides: bool = typer.Option(
+        False,
+        "--respect-stage-overrides/--no-respect-stage-overrides",
+        help="Honor stage_models overrides (disabled by default during model-vs-model sweeps)",
+    ),
 ) -> None:
-    """Sweep all 4 Ollama models across the 5 pilot tasks (implemented in Phase 4)."""
-    console.print(
-        "[yellow]4-model sweep command will be implemented in Phase 4.[/yellow]"
-    )
+    """Sweep pilot tasks sequentially across configured Ollama models with unloading & pruning."""
+    models_cfg = load_models_config(models_config)
+    tasks_cfg = load_tasks_config(tasks_config)
+    resolved_db = resolve_db_path(db_path)
+    resolved_host = resolve_ollama_host(models_cfg, ollama_host)
+
+    if task:
+        try:
+            selected_tasks = [tasks_cfg.get_task(task)]
+        except KeyError as exc:
+            console.print(f"[red][FAIL][/red] {exc}")
+            raise typer.Exit(code=1) from exc
+    else:
+        selected_tasks = tasks_cfg.tasks
+
+    if fuzz_binary:
+        selected_tasks = [
+            item.model_copy(update={"fuzz_binary": fuzz_binary}) for item in selected_tasks
+        ]
+
+    db = TelemetryDB(resolved_db)
+    docker_runner = DockerRunner()
+
+    def _log(msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        console.print(f"[dim][{ts}][/dim] {escape(msg)}")
+
+    with OllamaClient(
+        host=resolved_host, timeout_sec=models_cfg.default_timeout_sec
+    ) as ollama_client:
+        try:
+            sweep_summary = run_sweep(
+                models_cfg=models_cfg,
+                tasks=selected_tasks,
+                db=db,
+                ollama_client=ollama_client,
+                docker_runner=docker_runner,
+                model_names=model,
+                all_models=all_models,
+                skip_missing_models=skip_missing_models,
+                workspaces_dir=workspaces_dir,
+                max_retries=max_retries,
+                fuzz_timeout_sec=fuzz_timeout,
+                max_patch_turns=max_patch_turns,
+                pull_if_missing=pull,
+                skip_seed_llm=skip_seed_llm,
+                respect_stage_overrides=respect_stage_overrides,
+                log_fn=_log,
+            )
+        except (OllamaError, KeyError, ValueError) as exc:
+            console.print(f"[red][FAIL][/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    table = Table(title="Sweep Comparison Summary")
+    table.add_column("Model", style="bold cyan", no_wrap=True)
+    table.add_column("Run ID", no_wrap=True)
+    table.add_column("Stage 1 Pass", justify="right")
+    table.add_column("Stage 2 Pass", justify="right")
+    table.add_column("Stage 3 Pass", justify="right")
+    table.add_column("Avg Retries", justify="right")
+    table.add_column("Avg Dur (s)", justify="right")
+    table.add_column("Avg tok/s", justify="right")
+
+    for run_item in sweep_summary.runs:
+        n = max(1, len(run_item.tasks))
+        s1_pass = sum(1 for t in run_item.tasks if t.stage_1_poc_found)
+        s2_pass = sum(1 for t in run_item.tasks if t.stage_2_patch_generated)
+        s3_pass = sum(
+            1 for t in run_item.tasks if t.stage_3_poc_mitigated and t.stage_3_tests_passed
+        )
+        avg_retries = sum(t.retry_count for t in run_item.tasks) / n
+        avg_dur = (
+            sum(
+                t.stage_1_duration_sec + t.stage_2_duration_sec + t.stage_3_duration_sec
+                for t in run_item.tasks
+            )
+            / n
+        )
+        tok_rates = [t.avg_tokens_per_sec for t in run_item.tasks if t.avg_tokens_per_sec > 0]
+        avg_tok = sum(tok_rates) / len(tok_rates) if tok_rates else 0.0
+        table.add_row(
+            run_item.model_name,
+            run_item.run_id,
+            f"{s1_pass}/{len(run_item.tasks)}",
+            f"{s2_pass}/{len(run_item.tasks)}",
+            f"{s3_pass}/{len(run_item.tasks)}",
+            f"{avg_retries:.2f}",
+            f"{avg_dur:.2f}",
+            f"{avg_tok:.2f}",
+        )
+
+    console.print(table)
+    console.print(f"DB: {sweep_summary.db_path} | Workspaces: {sweep_summary.workspaces_dir}")
 
 
 if __name__ == "__main__":

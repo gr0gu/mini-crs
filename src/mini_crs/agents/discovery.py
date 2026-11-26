@@ -200,9 +200,21 @@ def _is_candidate_fuzz_binary(path: str) -> bool:
     if not name or name in _IGNORED_OUT_NAMES:
         return False
     lower = name.lower()
+    if lower.startswith("afl-"):
+        return False
     if any(lower.endswith(suffix) or f"{suffix}." in lower for suffix in _NON_FUZZ_SUFFIXES):
         return False
     return True
+
+
+def is_afl_driver_binary(container: ManagedContainer, fuzz_binary: str) -> bool:
+    """Return True if `fuzz_binary` was linked with `afl_driver` instead of libFuzzer."""
+    res = container.exec(
+        f"grep -qa 'This binary is built for AFL-fuzz' {shlex.quote(fuzz_binary)} 2>/dev/null "
+        "&& echo '__AFL_DRIVER__'",
+        timeout_sec=10,
+    )
+    return res.exit_code == 0 and "__AFL_DRIVER__" in res.stdout
 
 
 def _target_priority_key(
@@ -665,20 +677,52 @@ def run_discovery(
             corpus_count = len(seed_pairs)
         last_seed_count = corpus_count
 
-        _emit(
-            log_fn,
-            f"[Stage 1] Running {posixpath.basename(fuzz_binary)} ({slice_sec}s slice, {corpus_count} seed(s))...",
-        )
+        afl_mode = is_afl_driver_binary(container, fuzz_binary)
         dict_path = f"{fuzz_binary}.dict"
-        dict_flag_cmd = (
-            f"DICT_ARG=''; if [ -f {shlex.quote(dict_path)} ]; then "
-            f"DICT_ARG=\"-dict={dict_path}\"; fi; "
-            f"{shlex.quote(fuzz_binary)} {shlex.quote(corpus_dir)} "
-            f"-artifact_prefix={artifacts_dir}/ "
-            f"-max_total_time={slice_sec} "
-            "-print_final_stats=1 -rss_limit_mb=2048 $DICT_ARG"
-        )
-        fuzz_res = container.exec(dict_flag_cmd, timeout_sec=slice_sec + 30)
+        q_fuzz = shlex.quote(fuzz_binary)
+        q_corpus = shlex.quote(corpus_dir)
+        q_artifacts = shlex.quote(artifacts_dir)
+
+        if afl_mode:
+            _emit(
+                log_fn,
+                f"[Stage 1] Running {posixpath.basename(fuzz_binary)} via afl-fuzz ({slice_sec}s slice, {corpus_count} seed(s))...",
+            )
+            afl_out = "/tmp/mini_crs_afl_out"
+            q_afl_out = shlex.quote(afl_out)
+            fuzz_cmd = (
+                f"rm -rf {q_afl_out} && mkdir -p {q_afl_out}; "
+                f"for f in {q_corpus}/*; do [ -f \"$f\" ] || continue; "
+                f"{q_fuzz} \"$f\" >/dev/null 2>&1 || {{ cp \"$f\" {q_artifacts}/crash-seed-$(basename \"$f\"); break; }}; "
+                "done; "
+                f"if [ -z \"$(ls -A {q_artifacts} 2>/dev/null)\" ]; then "
+                "AFL_BIN=\"$(command -v afl-fuzz 2>/dev/null || echo /out/afl-fuzz)\"; "
+                "if [ -x \"$AFL_BIN\" ]; then "
+                f"DICT_ARG=''; if [ -f {shlex.quote(dict_path)} ]; then DICT_ARG=\"-x {dict_path}\"; fi; "
+                "AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_NO_AFFINITY=1 "
+                f"timeout -k 5 {slice_sec} \"$AFL_BIN\" -i {q_corpus} -o {q_afl_out} -m none -t 1000+ $DICT_ARG {q_fuzz} @@ || true; "
+                f"for c in $(find {q_afl_out} -path '*/crashes/id:*' -type f 2>/dev/null | head -n 10); do "
+                f"cp \"$c\" {q_artifacts}/crash-$(basename \"$c\"); "
+                "done; "
+                "fi; "
+                "fi"
+            )
+            fuzz_res = container.exec(fuzz_cmd, timeout_sec=slice_sec + 30)
+        else:
+            _emit(
+                log_fn,
+                f"[Stage 1] Running {posixpath.basename(fuzz_binary)} ({slice_sec}s slice, {corpus_count} seed(s))...",
+            )
+            fuzz_cmd = (
+                f"DICT_ARG=''; if [ -f {shlex.quote(dict_path)} ]; then "
+                f"DICT_ARG=\"-dict={dict_path}\"; fi; "
+                f"{q_fuzz} {q_corpus} "
+                f"-artifact_prefix={artifacts_dir}/ "
+                f"-max_total_time={slice_sec} "
+                "-print_final_stats=1 -rss_limit_mb=2048 $DICT_ARG"
+            )
+            fuzz_res = container.exec(fuzz_cmd, timeout_sec=slice_sec + 30)
+
         consumed = fuzz_res.duration_sec if fuzz_res.duration_sec > 0 else float(slice_sec)
         fuzz_budget_remaining = max(0.0, fuzz_budget_remaining - consumed)
         _emit(
@@ -691,6 +735,7 @@ def run_discovery(
                 event="libfuzzer_finished",
                 detail={
                     "fuzz_binary": fuzz_binary,
+                    "driver": "afl" if afl_mode else "libfuzzer",
                     "exit_code": fuzz_res.exit_code,
                     "timed_out": fuzz_res.timed_out,
                     "duration_sec": fuzz_res.duration_sec,
@@ -698,10 +743,17 @@ def run_discovery(
             )
         )
 
-        art_res = container.exec(f"ls -1t {shlex.quote(artifacts_dir)} 2>/dev/null || true", timeout_sec=10)
+        art_res = container.exec(f"ls -1t {q_artifacts} 2>/dev/null || true", timeout_sec=10)
         candidates = _ordered_crash_artifacts(art_res.stdout.splitlines())
         if not candidates:
-            errors.append(f"{posixpath.basename(fuzz_binary)}: no artifact (exit={fuzz_res.exit_code})")
+            err_tail = ""
+            if fuzz_res.exit_code not in (0, 124) and fuzz_res.stderr.strip():
+                last_line = fuzz_res.stderr.strip().splitlines()[-1][:160]
+                err_tail = f" - {last_line}"
+                _emit(log_fn, f"[Stage 1] {posixpath.basename(fuzz_binary)} stderr: {last_line}")
+            errors.append(
+                f"{posixpath.basename(fuzz_binary)}: no artifact (exit={fuzz_res.exit_code}{err_tail})"
+            )
             continue
 
         fuzz_output = "\n".join(

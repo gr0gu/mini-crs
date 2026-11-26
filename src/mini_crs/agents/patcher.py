@@ -442,7 +442,17 @@ def generate_patch(
                         },
                     )
                 )
-            if turn == max_turns - 1:
+            if turn == max_turns - 2 and max_turns >= 4 and not edited_via_tool:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "You have 2 turns remaining. Stop exploring files and apply your "
+                            "minimal root-cause fix NOW using `edit_file` (or output a ```diff block)."
+                        ),
+                    }
+                )
+            elif turn == max_turns - 1:
                 messages.append(
                     {
                         "role": "user",
