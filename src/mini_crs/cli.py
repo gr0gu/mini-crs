@@ -43,21 +43,28 @@ def list_models(
     models_config: Optional[Path] = typer.Option(
         None, "--models-config", help="Path to models.yaml"
     ),
+    active_only: bool = typer.Option(
+        False, "--active-only", help="Show only enabled models"
+    ),
 ) -> None:
-    """List the configured Ollama models and runtime settings."""
+    """List the configured Ollama models, active flags, and per-stage overrides."""
     cfg = load_models_config(models_config)
+    specs = cfg.active_models if active_only else cfg.models
     table = Table(title=f"Configured Ollama Models (host: {cfg.ollama_host})")
     table.add_column("Model", style="bold cyan", no_wrap=True)
+    table.add_column("Active", no_wrap=True)
     table.add_column("Arch Label")
     table.add_column("Runtime")
     table.add_column("num_ctx", justify="right")
     table.add_column("Tool Mode")
     table.add_column("Thinking")
 
-    for spec in cfg.models:
+    for spec in specs:
         tool_mode = "native" if spec.supports_native_tools else "prompt-json"
+        active_label = "[green]yes[/green]" if spec.enabled else "[dim]staged[/dim]"
         table.add_row(
             spec.name,
+            active_label,
             spec.arch_label,
             spec.runtime,
             str(spec.num_ctx),
@@ -65,6 +72,15 @@ def list_models(
             spec.thinking_format,
         )
     console.print(table)
+
+    overrides = {
+        stage: getattr(cfg.stage_models, stage)
+        for stage in ("discovery", "patcher", "verifier")
+        if getattr(cfg.stage_models, stage)
+    }
+    if overrides:
+        summary = ", ".join(f"{stage}={model}" for stage, model in overrides.items())
+        console.print(f"[cyan]Stage overrides:[/cyan] {summary}")
 
 
 @app.command("list-tasks")
@@ -120,12 +136,17 @@ def check(
     skip_docker: bool = typer.Option(
         False, "--skip-docker", help="Skip Docker daemon and container checks"
     ),
+    all_models: bool = typer.Option(
+        False, "--all-models", help="Check staged/disabled models in addition to active ones"
+    ),
 ) -> None:
     """Verify SQLite telemetry DB, Ollama models, and Docker linux/amd64 sandbox."""
     models_cfg = load_models_config(models_config)
     tasks_cfg = load_tasks_config(tasks_config)
     resolved_db = resolve_db_path(db_path)
     resolved_host = resolve_ollama_host(models_cfg, ollama_host)
+    target_models = models_cfg.models if all_models else models_cfg.active_models
+    staged_count = len(models_cfg.models) - len(models_cfg.active_models)
 
     has_failure = False
 
@@ -150,7 +171,7 @@ def check(
                     f"[green][OK][/green] Ollama reachable at {resolved_host} (version: {info})"
                 )
                 try:
-                    statuses = client.check_models(models_cfg.models)
+                    statuses = client.check_models(target_models)
                 except OllamaError as exc:
                     has_failure = True
                     console.print(f"[red][FAIL][/red] Failed listing Ollama models: {exc}")
@@ -178,6 +199,11 @@ def check(
                                 f"Run: ollama pull {item.name}",
                             )
                     console.print(table)
+                    if not all_models and staged_count > 0:
+                        console.print(
+                            f"[dim]{staged_count} staged model(s) skipped; "
+                            "pass --all-models to include them.[/dim]"
+                        )
 
     # 3. Docker & optional smoke-test check
     if skip_docker:

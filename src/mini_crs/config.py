@@ -10,10 +10,19 @@ import yaml
 from pydantic import BaseModel, Field
 
 
+_VALID_STAGES: tuple[str, ...] = ("discovery", "patcher", "verifier")
+
+
+def _normalize_model_tag(name: str) -> str:
+    cleaned = name.strip()
+    return f"{cleaned}:latest" if ":" not in cleaned else cleaned
+
+
 class ModelSpec(BaseModel):
     """Configuration for a single benchmarked Ollama model."""
 
     name: str
+    enabled: bool = True
     arch_label: str
     runtime: Literal["MLX", "GGUF"] | str
     num_ctx: int = Field(gt=0)
@@ -23,19 +32,52 @@ class ModelSpec(BaseModel):
     notes: str = ""
 
 
+class StageModelsConfig(BaseModel):
+    """Optional per-stage model overrides for discovery, patcher, and verifier."""
+
+    discovery: str | None = None
+    patcher: str | None = None
+    verifier: str | None = None
+
+
 class ModelsConfig(BaseModel):
     """Top-level configuration loaded from config/models.yaml."""
 
     ollama_host: str = "http://localhost:11434"
     default_timeout_sec: int = Field(default=300, gt=0)
+    stage_models: StageModelsConfig = Field(default_factory=StageModelsConfig)
     models: list[ModelSpec] = Field(default_factory=list)
 
+    @property
+    def active_models(self) -> list[ModelSpec]:
+        """Return only models with `enabled=True`."""
+        return [spec for spec in self.models if spec.enabled]
+
     def get_model(self, name: str) -> ModelSpec:
-        """Return the ModelSpec matching `name` or raise KeyError."""
+        """Return the ModelSpec matching `name` (with `:latest` normalization) or raise KeyError."""
         for spec in self.models:
             if spec.name == name:
                 return spec
+        target_norm = _normalize_model_tag(name)
+        for spec in self.models:
+            if _normalize_model_tag(spec.name) == target_norm:
+                return spec
         raise KeyError(f"Unknown model in config: {name}")
+
+    def resolve_stage_model(
+        self,
+        stage: str,
+        default_model: str,
+        respect_stage_overrides: bool = True,
+    ) -> ModelSpec:
+        """Resolve the ModelSpec for a CRS stage (`discovery`, `patcher`, `verifier`)."""
+        if stage not in _VALID_STAGES:
+            raise ValueError(
+                f"Invalid CRS stage {stage!r}; expected one of {_VALID_STAGES}"
+            )
+        override = getattr(self.stage_models, stage) if respect_stage_overrides else None
+        target_name = override or default_model
+        return self.get_model(target_name)
 
 
 class TaskSpec(BaseModel):

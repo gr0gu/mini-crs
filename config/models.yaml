@@ -1,8 +1,16 @@
 ollama_host: "http://localhost:11434"
 default_timeout_sec: 300
 
+# Optional per-stage model overrides (null = use the active run's model).
+# Example later: discovery: "gemma4:12b-mlx", patcher: "qwen3:30b"
+stage_models:
+  discovery: null
+  patcher: null
+  verifier: null
+
 models:
   - name: "gemma4:12b-mlx"
+    enabled: true
     arch_label: "12B MLX"
     runtime: "MLX"
     num_ctx: 32768
@@ -11,7 +19,8 @@ models:
     temperature: 0.2
     notes: "Apple MLX native | 256K ctx | Generalist fast baseline"
 
-  - name: "xploiter/the-xploiter"
+  - name: "xploiter/the-xploiter:latest"
+    enabled: true
     arch_label: "9.2GB Security"
     runtime: "GGUF"
     num_ctx: 16384
@@ -20,7 +29,9 @@ models:
     temperature: 0.2
     notes: "Llama Q5_K_M | 16K ctx | Security-tuned specialist"
 
+  # Staged models for later pulls / multi-stage sweeps
   - name: "gemma4:26b-mlx"
+    enabled: false
     arch_label: "26B-A4B MLX"
     runtime: "MLX"
     num_ctx: 32768
@@ -30,6 +41,7 @@ models:
     notes: "Apple MLX MoE (A4B) | 256K ctx | High-efficiency MLX reasoning"
 
   - name: "qwen3:30b"
+    enabled: false
     arch_label: "30B-A3B MoE"
     runtime: "GGUF"
     num_ctx: 32768
