@@ -279,3 +279,58 @@ def test_run_discovery_cycles_targets_and_rejects_non_reproducible_oom(tmp_path:
     assert res.fuzz_binary == "/out/fuzz_as"
     assert (tmp_path / "poc.bin").read_bytes() == b"REALCRASH"
     assert any(ev.event == "non_reproducible_artifact_ignored" for ev in res.trace)
+
+
+def test_run_discovery_ignores_libfuzzer_fuzz_target_exited(tmp_path: Path) -> None:
+    class _FuzzTargetExitedContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            self.commands.append(cmd)
+            if "rm -rf /tmp/mini_crs_corpus" in cmd:
+                self.files = {
+                    k: v for k, v in self.files.items() if not k.startswith("/tmp/mini_crs_artifacts/")
+                }
+                return ExecResult(exit_code=0)
+            if "-artifact_prefix=/tmp/mini_crs_artifacts/" in cmd:
+                if "/out/fuzz_objdump " in cmd:
+                    self.files["/tmp/mini_crs_artifacts/crash-exit"] = b"BADELF"
+                    return ExecResult(exit_code=77, stderr="==1== ERROR: libFuzzer: fuzz target exited")
+                if "/out/fuzz_as " in cmd:
+                    self.files["/tmp/mini_crs_artifacts/crash-asan"] = b"ASAN_TRIGGER"
+                    return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
+            if "ls -1t /tmp/mini_crs_artifacts" in cmd:
+                names = [k.rsplit("/", 1)[-1] for k in self.files if k.startswith("/tmp/mini_crs_artifacts/")]
+                return ExecResult(exit_code=0, stdout="\n".join(names))
+            if "/out/fuzz_objdump /tmp/mini_crs_artifacts/crash-exit" in cmd:
+                return ExecResult(
+                    exit_code=77,
+                    stderr="==1== ERROR: libFuzzer: fuzz target exited\nSUMMARY: libFuzzer: fuzz target exited",
+                )
+            if "/out/fuzz_as /tmp/mini_crs_artifacts/crash-asan" in cmd:
+                return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
+            return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
+
+    ctr = _FuzzTargetExitedContainer()
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils-gdb",
+        docker_image="n132/arvo:47101-vul",
+        fuzz_timeout_sec=30,
+    )
+    res = run_discovery(
+        container=ctr,  # type: ignore[arg-type]
+        task=task,
+        workspace_dir=tmp_path,
+        skip_seed_llm=True,
+    )
+    assert res.poc_found is True
+    assert res.fuzz_binary == "/out/fuzz_as"
+    assert (tmp_path / "poc.bin").read_bytes() == b"ASAN_TRIGGER"
+    ignored = [ev for ev in res.trace if ev.event == "non_reproducible_artifact_ignored"]
+    assert ignored and "non-bug libFuzzer exit/OOM" in str(ignored[0].detail.get("reason"))

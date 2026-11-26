@@ -235,3 +235,106 @@ def test_compact_messages_if_needed_trims_old_tool_outputs() -> None:
     assert messages[0]["content"] == "System instructions"
     assert messages[3]["content"].startswith("[compacted tool output: ")
     assert messages[5]["content"] == long_recent
+
+
+def test_generate_patch_via_edit_file_collects_git_diff(tmp_path: Path) -> None:
+    class _GitEditFakeContainer:
+        def __init__(self) -> None:
+            self.edited = False
+
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            if "-name .git" in cmd:
+                return ExecResult(exit_code=0, stdout="/src/binutils-gdb/.git\n")
+            if "python3 -c" in cmd:
+                self.edited = True
+                return ExecResult(exit_code=0, stdout="OK\n")
+            if "git -C /src/binutils-gdb diff" in cmd and self.edited:
+                return ExecResult(exit_code=0, stdout=VALID_DIFF)
+            return ExecResult(exit_code=0, stdout="")
+
+    turn = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        turn["n"] += 1
+        if turn["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gemma4:12b-mlx",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_edit",
+                                "function": {
+                                    "name": "edit_file",
+                                    "arguments": {
+                                        "path": "/src/binutils-gdb/binutils/dwarf.c",
+                                        "target_text": "val = *data;",
+                                        "replacement_text": "if (data >= end)\n    return;\n  val = *data;",
+                                    },
+                                },
+                            }
+                        ],
+                    },
+                    "prompt_eval_count": 100,
+                    "eval_count": 40,
+                    "eval_duration": 1_000_000_000,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemma4:12b-mlx",
+                "message": {
+                    "role": "assistant",
+                    "content": "Applied bounds check in dwarf.c via edit_file.",
+                },
+                "prompt_eval_count": 120,
+                "eval_count": 15,
+                "eval_duration": 500_000_000,
+            },
+        )
+
+    asan = AsanReport(crash_type="heap-buffer-overflow", formatted_summary="overflow")
+    model = ModelSpec(
+        name="gemma4:12b-mlx",
+        arch_label="12B MLX",
+        runtime="MLX",
+        num_ctx=32768,
+        supports_native_tools=True,
+        thinking_format="gemma4",
+    )
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils-gdb",
+        docker_image="n132/arvo:47101-vul",
+    )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        ollama = OllamaClient(http_client=http_client)
+        res = generate_patch(
+            container=_GitEditFakeContainer(),  # type: ignore[arg-type]
+            ollama_client=ollama,
+            model=model,
+            task=task,
+            asan_report=asan,
+            workspace_dir=tmp_path,
+        )
+
+    assert res.patch_generated is True
+    assert res.patch_diff == VALID_DIFF
+    assert (tmp_path / "fix.patch").read_text(encoding="utf-8") == VALID_DIFF
+    assert any(
+        ev.event == "patch_extracted" and ev.detail.get("source") == "git_diff"
+        for ev in res.trace
+    )

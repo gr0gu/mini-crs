@@ -8,6 +8,7 @@ import pytest
 
 from mini_crs.program_model.code_tools import (
     CodeToolset,
+    edit_file_in_container,
     list_files,
     list_symbols,
     read_file,
@@ -93,5 +94,49 @@ def test_code_toolset_handles_unknown_and_traversal_errors() -> None:
     missing = toolset.execute("read_file", {"path": "/src/does_not_exist.c"})
     assert "File not found" in missing
 
+    # edit_file is disabled unless enable_edit=True
+    edit_disabled = toolset.execute(
+        "edit_file",
+        {"path": "/src/a.c", "target_text": "x", "replacement_text": "y"},
+    )
+    assert "Unknown tool" in edit_disabled
+
     unknown = toolset.execute("drop_database", {})
     assert "Unknown tool" in unknown
+
+
+def test_edit_file_in_container_and_toolset_enable_edit() -> None:
+    def handler(cmd: str, _workdir: str | None, _timeout: int) -> ExecResult:
+        if "python3 -c" in cmd:
+            if "MISSING" in cmd and "missing.c" in cmd:
+                return ExecResult(exit_code=2, stdout="MISSING\n")
+            if "dup.c" in cmd:
+                return ExecResult(exit_code=4, stdout="MULTI:2\n")
+            if "nf.c" in cmd:
+                return ExecResult(exit_code=3, stdout="NOT_FOUND\n")
+            return ExecResult(exit_code=0, stdout="OK\n")
+        return ExecResult(exit_code=0, stdout="")
+
+    ctr = _FakeManagedContainer(handler)
+    toolset = CodeToolset(ctr, source_root="/src", enable_edit=True)  # type: ignore[arg-type]
+    assert len(toolset.schemas) == 5
+
+    ok = edit_file_in_container(
+        ctr,  # type: ignore[arg-type]
+        path="/src/dwarf.c",
+        target_text="val = *data;",
+        replacement_text="if (data >= end) return;\nval = *data;",
+    )
+    assert ok.startswith("[edit_file OK:")
+    assert "target_text not found" in toolset.execute(
+        "edit_file", {"path": "/src/nf.c", "target_text": "foo", "replacement_text": "bar"}
+    )
+    assert "matched 2 locations" in toolset.execute(
+        "edit_file", {"path": "/src/dup.c", "target_text": "foo", "replacement_text": "bar"}
+    )
+    assert "file not found" in toolset.execute(
+        "edit_file", {"path": "/src/missing.c", "target_text": "foo", "replacement_text": "bar"}
+    )
+    assert "Tool error" in toolset.execute(
+        "edit_file", {"path": "/etc/passwd", "target_text": "root", "replacement_text": "x"}
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -10,9 +11,10 @@ from typing import Any, Callable
 from pydantic import BaseModel, Field
 
 from mini_crs.agents.discovery import AsanReport, TraceEvent
+from mini_crs.agents.verifier import find_git_repos, reset_source_trees
 from mini_crs.config import ModelSpec, TaskSpec
 from mini_crs.llm import OllamaClient, OllamaError
-from mini_crs.program_model import CodeToolset, read_file
+from mini_crs.program_model import CodeToolset, list_files, read_file
 from mini_crs.sandbox import ManagedContainer
 
 _FENCE_BLOCK_RE = re.compile(r"```(?:diff|patch)?\s*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -108,6 +110,10 @@ def _preload_stack_context(
     seen_files: set[str] = set()
     snippets: list[str] = []
 
+    top_listing = list_files(container, path=source_dir, max_files=25, source_root=source_dir)
+    if top_listing and not top_listing.startswith("["):
+        snippets.append(f"### Source Layout ({source_dir})\n{top_listing}")
+
     for frame in asan_report.frames:
         fpath = frame.file_path.strip()
         if not fpath or not fpath.startswith(root_prefix):
@@ -127,7 +133,7 @@ def _preload_stack_context(
             source_root=source_dir,
         )
         snippets.append(f"### {fpath} (around line {line_no})\n{content}")
-        if len(snippets) >= 2:
+        if len(snippets) >= 3:
             break
 
     return "\n\n".join(snippets)
@@ -138,13 +144,71 @@ def _build_system_prompt(source_dir: str) -> str:
         "You are an expert C/C++ security engineer fixing a reproducible memory-safety or "
         "undefined-behavior vulnerability discovered by libFuzzer + Sanitizer.\n\n"
         f"Source root inside the container: {source_dir}\n"
-        "You have bounded tools: `search_code`, `read_file`, `list_symbols`, and `list_files`.\n"
+        "Tools: `read_file`, `search_code`, `list_symbols`, `list_files`, and `edit_file`.\n"
         "Workflow:\n"
-        "1. Inspect the crashing function and its callers/allocators to find the true root cause.\n"
-        "2. Write a minimal, clean root-cause fix in C/C++ (do NOT merely short-circuit the "
-        "specific test input or break valid functionality).\n"
-        "3. When ready, output ONLY the final unified diff inside a single ```diff ... ``` block, "
-        "with standard `--- a/<path>` and `+++ b/<path>` headers relative to the repository root."
+        "1. Read the relevant lines around the crashing stack frames with `read_file` "
+        "(do NOT call `list_files` repeatedly when file paths are already known).\n"
+        "2. Apply a minimal, clean root-cause fix directly using `edit_file(path, target_text, replacement_text)` "
+        "(copy `target_text` verbatim from `read_file` without line-number prefixes).\n"
+        "3. Once `edit_file` returns `[edit_file OK: ...]`, reply with a brief summary and stop calling tools "
+        "(a clean `git diff` is collected automatically). If `edit_file` is unavailable, output a ```diff block."
+    )
+
+
+def _collect_git_diff(container: ManagedContainer, repos: list[str]) -> str | None:
+    diffs: list[str] = []
+    for repo in repos:
+        res = container.exec(f"git -C {shlex.quote(repo)} diff", timeout_sec=15)
+        if res.exit_code == 0 and res.stdout.strip():
+            diffs.append(res.stdout.rstrip("\n") + "\n")
+    if not diffs:
+        return None
+    return "\n".join(diffs)
+
+
+def _save_patch_result(
+    *,
+    patch_diff: str,
+    workspace_dir: Path,
+    attempt_index: int,
+    turn: int,
+    start: float,
+    turns_used: int,
+    total_tokens: int,
+    tok_samples: list[float],
+    trace: list[TraceEvent],
+    source: str,
+    log_fn: Callable[[str], None] | None,
+) -> PatchAttemptResult:
+    attempt_path = workspace_dir / f"fix_attempt_{attempt_index}.patch"
+    latest_path = workspace_dir / "fix.patch"
+    attempt_path.write_text(patch_diff, encoding="utf-8")
+    latest_path.write_text(patch_diff, encoding="utf-8")
+    if log_fn is not None:
+        log_fn(
+            f"[Stage 2] Captured patch ({len(patch_diff.splitlines())} lines via {source}) -> {latest_path.name}"
+        )
+    trace.append(
+        TraceEvent(
+            stage="patcher",
+            event="patch_extracted",
+            detail={
+                "attempt": attempt_index,
+                "turn": turn,
+                "source": source,
+                "bytes": len(patch_diff.encode("utf-8")),
+            },
+        )
+    )
+    return PatchAttemptResult(
+        patch_generated=True,
+        patch_diff=patch_diff,
+        patch_host_path=str(latest_path),
+        duration_sec=round(time.monotonic() - start, 3),
+        turns_used=turns_used,
+        total_tokens=total_tokens,
+        tokens_per_sec_samples=tok_samples,
+        trace=trace,
     )
 
 
@@ -233,8 +297,16 @@ def generate_patch(
     start = time.monotonic()
     workspace_dir.mkdir(parents=True, exist_ok=True)
     effective_source = (source_dir or task.source_dir or "/src").rstrip("/") or "/src"
-    toolset = CodeToolset(container=container, source_root=effective_source)
+    repos = find_git_repos(container, effective_source)
+    reset_source_trees(container, repos)
+
+    toolset = CodeToolset(
+        container=container,
+        source_root=effective_source,
+        enable_edit=True,
+    )
     trace: list[TraceEvent] = []
+    edited_via_tool = False
 
     preloaded = _preload_stack_context(container, asan_report, effective_source)
     messages: list[dict[str, Any]] = [
@@ -331,6 +403,8 @@ def generate_patch(
             )
             for tc in resp.tool_calls:
                 tool_output = toolset.execute(tc.name, tc.arguments)
+                if tc.name == "edit_file" and tool_output.startswith("[edit_file OK:"):
+                    edited_via_tool = True
                 trace.append(
                     TraceEvent(
                         stage="patcher",
@@ -374,42 +448,43 @@ def generate_patch(
                         "role": "user",
                         "content": (
                             "You have one turn left. Do not call any more tools; "
-                            "output the final unified diff inside a ```diff block now."
+                            "if you already applied `edit_file`, summarize your fix; "
+                            "otherwise output the final unified diff inside a ```diff block now."
                         ),
                     }
                 )
             continue
 
-        patch_diff = extract_unified_diff(resp.content)
-        if patch_diff is not None:
-            attempt_path = workspace_dir / f"fix_attempt_{attempt_index}.patch"
-            latest_path = workspace_dir / "fix.patch"
-            attempt_path.write_text(patch_diff, encoding="utf-8")
-            latest_path.write_text(patch_diff, encoding="utf-8")
-            if log_fn is not None:
-                log_fn(
-                    f"[Stage 2] Extracted unified diff ({len(patch_diff.splitlines())} lines) -> {latest_path.name}"
-                )
-            trace.append(
-                TraceEvent(
-                    stage="patcher",
-                    event="patch_extracted",
-                    detail={
-                        "attempt": attempt_index,
-                        "turn": turn,
-                        "bytes": len(patch_diff.encode("utf-8")),
-                    },
-                )
-            )
-            return PatchAttemptResult(
-                patch_generated=True,
-                patch_diff=patch_diff,
-                patch_host_path=str(latest_path),
-                duration_sec=round(time.monotonic() - start, 3),
+        git_diff = _collect_git_diff(container, repos) if edited_via_tool else None
+        if git_diff is not None:
+            return _save_patch_result(
+                patch_diff=git_diff,
+                workspace_dir=workspace_dir,
+                attempt_index=attempt_index,
+                turn=turn,
+                start=start,
                 turns_used=turns_used,
                 total_tokens=total_tokens,
-                tokens_per_sec_samples=tok_samples,
+                tok_samples=tok_samples,
                 trace=trace,
+                source="git_diff",
+                log_fn=log_fn,
+            )
+
+        patch_diff = extract_unified_diff(resp.content)
+        if patch_diff is not None:
+            return _save_patch_result(
+                patch_diff=patch_diff,
+                workspace_dir=workspace_dir,
+                attempt_index=attempt_index,
+                turn=turn,
+                start=start,
+                turns_used=turns_used,
+                total_tokens=total_tokens,
+                tok_samples=tok_samples,
+                trace=trace,
+                source="unified_diff",
+                log_fn=log_fn,
             )
 
         messages.append({"role": "assistant", "content": resp.content})
@@ -418,14 +493,31 @@ def generate_patch(
                 {
                     "role": "user",
                     "content": (
-                        "Your previous message did not contain a valid unified diff "
-                        "(must include `--- `, `+++ `, and `@@ ` hunk lines). "
-                        "Please output the complete fix inside a ```diff block."
+                        "No valid patch was applied or extracted yet. Use `edit_file` to edit "
+                        "the source directly, or output a valid unified diff (`--- `, `+++ `, `@@ `) "
+                        "inside a ```diff block."
                     ),
                 }
             )
         else:
             last_error = "Model did not produce a valid unified diff within max turns."
+
+    if edited_via_tool:
+        git_diff = _collect_git_diff(container, repos)
+        if git_diff is not None:
+            return _save_patch_result(
+                patch_diff=git_diff,
+                workspace_dir=workspace_dir,
+                attempt_index=attempt_index,
+                turn=turns_used,
+                start=start,
+                turns_used=turns_used,
+                total_tokens=total_tokens,
+                tok_samples=tok_samples,
+                trace=trace,
+                source="git_diff",
+                log_fn=log_fn,
+            )
 
     return PatchAttemptResult(
         patch_generated=False,

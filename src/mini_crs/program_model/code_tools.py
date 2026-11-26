@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import posixpath
 import shlex
 from typing import Any
@@ -124,6 +125,36 @@ CODE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+EDIT_FILE_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "edit_file",
+        "description": (
+            "Apply an exact targeted edit to a source file in the container by replacing "
+            "`target_text` (must match exactly once) with `replacement_text`. "
+            "Always read the exact lines with `read_file` before calling `edit_file`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path inside the source root.",
+                },
+                "target_text": {
+                    "type": "string",
+                    "description": "Exact existing multi-line code snippet to replace (must occur once).",
+                },
+                "replacement_text": {
+                    "type": "string",
+                    "description": "Replacement C/C++ code snippet.",
+                },
+            },
+            "required": ["path", "target_text", "replacement_text"],
+        },
+    },
+}
 
 
 def _truncate_output(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -293,6 +324,59 @@ def list_files(
     return _truncate_output(output)
 
 
+def edit_file_in_container(
+    container: ManagedContainer,
+    path: str,
+    target_text: str,
+    replacement_text: str,
+    source_root: str = "/src",
+) -> str:
+    """Replace a unique `target_text` snippet with `replacement_text` inside `source_root`."""
+    safe_path = resolve_safe_src_path(path, source_root=source_root)
+    if not target_text:
+        return "[edit_file error: target_text must be non-empty]"
+
+    t_b64 = base64.b64encode(target_text.encode("utf-8")).decode("ascii")
+    r_b64 = base64.b64encode(replacement_text.encode("utf-8")).decode("ascii")
+
+    py_script = (
+        "import base64, os, sys; "
+        f"p={safe_path!r}; "
+        f"tgt=base64.b64decode({t_b64!r}).decode('utf-8'); "
+        f"rep=base64.b64decode({r_b64!r}).decode('utf-8'); "
+        "os.path.isfile(p) or (print('MISSING'), sys.exit(2)); "
+        "s=open(p,'r',encoding='utf-8',errors='surrogateescape').read(); "
+        "c=s.count(tgt); "
+        "c==0 and (print('NOT_FOUND'), sys.exit(3)); "
+        "c>1 and (print(f'MULTI:{c}'), sys.exit(4)); "
+        "open(p,'w',encoding='utf-8',errors='surrogateescape').write(s.replace(tgt,rep,1)); "
+        "print('OK')"
+    )
+    cmd = (
+        "if command -v python3 >/dev/null 2>&1; then "
+        f"python3 -c {shlex.quote(py_script)}; "
+        "else echo 'NO_PYTHON3' >&2; exit 5; fi"
+    )
+    res = container.exec(cmd, timeout_sec=20)
+    out = res.stdout.strip()
+    if res.exit_code == 2 or "MISSING" in out:
+        return f"[edit_file error: file not found: {safe_path}]"
+    if res.exit_code == 3 or "NOT_FOUND" in out:
+        return (
+            f"[edit_file error: target_text not found verbatim in {safe_path}. "
+            "Use `read_file` to inspect exact whitespace and line contents first.]"
+        )
+    if res.exit_code == 4 or out.startswith("MULTI:"):
+        count_str = out.split(":", 1)[1] if ":" in out else "multiple"
+        return (
+            f"[edit_file error: target_text matched {count_str} locations in {safe_path}. "
+            "Include more surrounding context lines so it matches uniquely.]"
+        )
+    if res.exit_code != 0 or "OK" not in out:
+        return f"[edit_file error exit={res.exit_code}] {res.stderr.strip() or out}"
+    return f"[edit_file OK: updated {safe_path}]"
+
+
 def _as_int(value: Any, default: int) -> int:
     try:
         return int(value)
@@ -303,12 +387,20 @@ def _as_int(value: Any, default: int) -> int:
 class CodeToolset:
     """Dispatcher binding bounded code tools to a running ManagedContainer."""
 
-    def __init__(self, container: ManagedContainer, source_root: str = "/src") -> None:
+    def __init__(
+        self,
+        container: ManagedContainer,
+        source_root: str = "/src",
+        enable_edit: bool = False,
+    ) -> None:
         self.container = container
         self.source_root = source_root
+        self.enable_edit = enable_edit
 
     @property
     def schemas(self) -> list[dict[str, Any]]:
+        if self.enable_edit:
+            return [*CODE_TOOL_SCHEMAS, EDIT_FILE_SCHEMA]
         return CODE_TOOL_SCHEMAS
 
     def execute(self, name: str, arguments: dict[str, Any] | None = None) -> str:
@@ -345,6 +437,14 @@ class CodeToolset:
                     path=args.get("path"),
                     pattern=args.get("pattern"),
                     max_files=_as_int(args.get("max_files"), _MAX_FILES),
+                    source_root=self.source_root,
+                )
+            if name == "edit_file" and self.enable_edit:
+                return edit_file_in_container(
+                    container=self.container,
+                    path=str(args.get("path", "")),
+                    target_text=str(args.get("target_text", "")),
+                    replacement_text=str(args.get("replacement_text", "")),
                     source_root=self.source_root,
                 )
             return f"[Unknown tool: {name}]"

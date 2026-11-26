@@ -14,7 +14,7 @@ models:
     arch_label: "12B MLX"
     runtime: "MLX"
     num_ctx: 32768
-    num_predict: 4096
+    num_predict: 2048
     supports_native_tools: true
     thinking_format: "gemma4"
     temperature: 0.2

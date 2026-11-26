@@ -52,9 +52,14 @@ _IGNORED_OUT_NAMES: frozenset[str] = frozenset(
 )
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _SANITIZER_CRASH_RE = re.compile(
-    r"(ERROR:\s*(?:AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer|MemorySanitizer|libFuzzer)|"
+    r"(ERROR:\s*(?:AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer|MemorySanitizer)|"
+    r"ERROR:\s*libFuzzer:\s*deadly signal|"
     r"SUMMARY:\s*(?:AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer|MemorySanitizer)|"
     r"runtime error:)"
+)
+_NON_BUG_LIBFUZZER_RE = re.compile(
+    r"ERROR:\s*libFuzzer:\s*(?:fuzz target exited|out-of-memory|timeout)",
+    re.IGNORECASE,
 )
 
 
@@ -707,15 +712,16 @@ def run_discovery(
             replay_output = "\n".join(
                 part for part in (replay_res.stderr, replay_res.stdout) if part and part.strip()
             ).strip()
-            reproduced = (
-                replay_res.timed_out
-                or replay_res.exit_code != 0
-                or bool(_SANITIZER_CRASH_RE.search(replay_output))
+            has_real_sanitizer = bool(_SANITIZER_CRASH_RE.search(replay_output))
+            is_non_bug_exit = bool(_NON_BUG_LIBFUZZER_RE.search(replay_output)) and not has_real_sanitizer
+            reproduced = has_real_sanitizer or (
+                not is_non_bug_exit and (replay_res.timed_out or replay_res.exit_code != 0)
             )
             if not reproduced:
+                reason = "non-bug libFuzzer exit/OOM" if is_non_bug_exit else "exit=0, no sanitizer error"
                 _emit(
                     log_fn,
-                    f"[Stage 1] Ignoring non-reproducing artifact: {artifact_name} (exit=0, no sanitizer error)",
+                    f"[Stage 1] Ignoring artifact {artifact_name} ({reason})",
                 )
                 trace.append(
                     TraceEvent(
@@ -725,6 +731,7 @@ def run_discovery(
                             "fuzz_binary": fuzz_binary,
                             "artifact": artifact_container_path,
                             "exit_code": replay_res.exit_code,
+                            "reason": reason,
                         },
                     )
                 )
