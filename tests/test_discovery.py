@@ -10,6 +10,8 @@ import httpx
 
 from mini_crs.agents.discovery import (
     discover_fuzz_binary,
+    discover_fuzz_targets,
+    find_harness_for_binary,
     parse_asan_report,
     parse_seed_specs,
     run_discovery,
@@ -62,6 +64,23 @@ def test_parse_seed_specs_handles_encodings_and_malformed_items() -> None:
         ("text_seed", b"HELLO"),
     ]
 
+    obj_mode = json.dumps(
+        {
+            "seeds": [
+                {"name": "s1", "encoding": "hex", "content": "7f454c46"},
+                {"name": "s2", "encoding": "utf-8", "content": "abc"},
+            ]
+        }
+    )
+    assert parse_seed_specs(obj_mode) == [("s1", b"\x7fELF"), ("s2", b"abc")]
+
+    truncated = (
+        '{"seeds": [{"name": "ok1", "encoding": "hex", "content": "7f45"}, '
+        '{"name": "ok2", "encoding": "utf-8", "content": "hi"}, '
+        '{"name": "cut", "encoding": "hex", "content": "00'
+    )
+    assert parse_seed_specs(truncated) == [("ok1", b"\x7fE"), ("ok2", b"hi")]
+
 
 class _DiscoveryFakeContainer:
     def __init__(self) -> None:
@@ -80,14 +99,24 @@ class _DiscoveryFakeContainer:
         if "find /out" in cmd:
             return ExecResult(
                 exit_code=0,
-                stdout="/out/helper.so\n/out/fuzz_dwarf\n/out/llvm-symbolizer\n/out/other_tool\n",
+                stdout=(
+                    "/out/fuzz_as\n"
+                    "/out/fuzz_disas_ext-bfd_arch_arm\n"
+                    "/out/fuzz_objdump\n"
+                    "/out/helper.so\n"
+                    "/out/llvm-symbolizer\n"
+                ),
             )
-        if "command -v arvo" in cmd:
-            return ExecResult(exit_code=0, stdout="#!/bin/sh\n/out/fuzz_dwarf /tmp/poc\n")
+        if "*_seed_corpus.zip" in cmd:
+            return ExecResult(exit_code=0, stdout="/out/fuzz_objdump_seed_corpus.zip\n")
+        if "/src/fuzz_objdump.c" in cmd and "if [ -f" in cmd:
+            return ExecResult(exit_code=0, stdout="/src/fuzz_objdump.c\n")
+        if "/src/fuzz_disas_ext.c" in cmd and "if [ -f" in cmd:
+            return ExecResult(exit_code=0, stdout="/src/fuzz_disas_ext.c\n")
         if "LLVMFuzzerTestOneInput" in cmd:
             return ExecResult(
                 exit_code=0,
-                stdout="/src/fuzz_dwarf.c:10:int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {",
+                stdout="/src/fuzz_objdump.c:10:int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {",
             )
         if "awk -v s=1" in cmd:
             return ExecResult(
@@ -95,11 +124,15 @@ class _DiscoveryFakeContainer:
                 stdout="10: int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { return 0; }",
             )
         if "-artifact_prefix=/tmp/mini_crs_artifacts/" in cmd:
-            self.files["/tmp/mini_crs_artifacts/crash-deadbeef"] = b"\x7fELFCRASH"
-            return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
+            if "/out/fuzz_objdump " in cmd:
+                self.files["/tmp/mini_crs_artifacts/crash-deadbeef"] = b"\x7fELFCRASH"
+                return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
+            return ExecResult(exit_code=0, stdout="Done")
         if "ls -1t /tmp/mini_crs_artifacts" in cmd:
-            return ExecResult(exit_code=0, stdout="crash-deadbeef\n")
-        if "/out/fuzz_dwarf /tmp/mini_crs_artifacts/crash-deadbeef" in cmd:
+            if "/tmp/mini_crs_artifacts/crash-deadbeef" in self.files:
+                return ExecResult(exit_code=0, stdout="crash-deadbeef\n")
+            return ExecResult(exit_code=0, stdout="")
+        if "/out/fuzz_objdump /tmp/mini_crs_artifacts/crash-deadbeef" in cmd:
             return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
         return ExecResult(exit_code=0, stdout="")
 
@@ -110,14 +143,29 @@ class _DiscoveryFakeContainer:
         return self.files[container_path]
 
 
-def test_discover_fuzz_binary_auto_prefers_arvo_target() -> None:
+def test_discover_fuzz_targets_prioritizes_corpus_and_matches_harnesses() -> None:
     ctr = _DiscoveryFakeContainer()
     task = TaskSpec(
         task_id="arvo:47101",
         repo_name="binutils-gdb",
         docker_image="n132/arvo:47101-vul",
     )
-    assert discover_fuzz_binary(ctr, task) == "/out/fuzz_dwarf"  # type: ignore[arg-type]
+    targets, zips = discover_fuzz_targets(ctr, task)  # type: ignore[arg-type]
+    assert targets == [
+        "/out/fuzz_objdump",
+        "/out/fuzz_as",
+        "/out/fuzz_disas_ext-bfd_arch_arm",
+    ]
+    assert "/out/fuzz_objdump_seed_corpus.zip" in zips
+    assert discover_fuzz_binary(ctr, task) == "/out/fuzz_objdump"  # type: ignore[arg-type]
+    assert (
+        find_harness_for_binary(ctr, "/out/fuzz_objdump", "/src")  # type: ignore[arg-type]
+        == "/src/fuzz_objdump.c"
+    )
+    assert (
+        find_harness_for_binary(ctr, "/out/fuzz_disas_ext-bfd_arch_arm", "/src")  # type: ignore[arg-type]
+        == "/src/fuzz_disas_ext.c"
+    )
 
 
 def test_run_discovery_captures_poc_and_asan_report(tmp_path: Path) -> None:
@@ -126,7 +174,7 @@ def test_run_discovery_captures_poc_and_asan_report(tmp_path: Path) -> None:
         task_id="arvo:47101",
         repo_name="binutils-gdb",
         docker_image="n132/arvo:47101-vul",
-        fuzz_timeout_sec=10,
+        fuzz_timeout_sec=20,
     )
     model = ModelSpec(
         name="gemma4:12b-mlx",
@@ -148,7 +196,7 @@ def test_run_discovery_captures_poc_and_asan_report(tmp_path: Path) -> None:
                 "message": {
                     "role": "assistant",
                     "content": json.dumps(
-                        [{"name": "s1", "encoding": "hex", "content": "7f454c46"}]
+                        {"seeds": [{"name": "s1", "encoding": "hex", "content": "7f454c46"}]}
                     ),
                 },
                 "prompt_eval_count": 80,
@@ -169,19 +217,21 @@ def test_run_discovery_captures_poc_and_asan_report(tmp_path: Path) -> None:
         )
 
     assert res.poc_found is True
-    assert res.fuzz_binary == "/out/fuzz_dwarf"
+    assert res.fuzz_binary == "/out/fuzz_objdump"
+    assert res.harness_path == "/src/fuzz_objdump.c"
     assert res.total_tokens == 110
     assert seen_requests[0]["think"] is False
+    assert seen_requests[0]["format"] == "json"
     assert seen_requests[0]["options"]["num_predict"] == 1024
-    assert any("-rss_limit_mb=0" in c for c in ctr.commands)
+    assert any("-rss_limit_mb=2048" in c for c in ctr.commands)
     assert (tmp_path / "poc.bin").read_bytes() == b"\x7fELFCRASH"
     assert "heap-buffer-overflow" in (tmp_path / "asan_report.txt").read_text(encoding="utf-8")
     assert res.asan_report is not None
     assert res.asan_report.crash_type == "heap-buffer-overflow"
 
 
-def test_run_discovery_rejects_non_reproducible_oom_artifact(tmp_path: Path) -> None:
-    class _FalsePositiveOomContainer(_DiscoveryFakeContainer):
+def test_run_discovery_cycles_targets_and_rejects_non_reproducible_oom(tmp_path: Path) -> None:
+    class _MultiTargetOomContainer(_DiscoveryFakeContainer):
         def exec(
             self,
             command: str | list[str],
@@ -191,22 +241,33 @@ def test_run_discovery_rejects_non_reproducible_oom_artifact(tmp_path: Path) -> 
         ) -> ExecResult:
             cmd = command if isinstance(command, str) else " ".join(command)
             self.commands.append(cmd)
+            if "rm -rf /tmp/mini_crs_corpus" in cmd:
+                self.files = {
+                    k: v for k, v in self.files.items() if not k.startswith("/tmp/mini_crs_artifacts/")
+                }
+                return ExecResult(exit_code=0)
             if "-artifact_prefix=/tmp/mini_crs_artifacts/" in cmd:
-                self.files["/tmp/mini_crs_artifacts/oom-49c4"] = b"zzmzmmm"
-                return ExecResult(exit_code=77, stderr="ERROR: libFuzzer: out-of-memory")
+                if "/out/fuzz_objdump " in cmd:
+                    self.files["/tmp/mini_crs_artifacts/oom-49c4"] = b"zzmzmmm"
+                    return ExecResult(exit_code=77, stderr="ERROR: libFuzzer: out-of-memory")
+                if "/out/fuzz_as " in cmd:
+                    self.files["/tmp/mini_crs_artifacts/crash-real"] = b"REALCRASH"
+                    return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
             if "ls -1t /tmp/mini_crs_artifacts" in cmd:
-                return ExecResult(exit_code=0, stdout="oom-49c4\n")
-            if "/out/fuzz_dwarf /tmp/mini_crs_artifacts/oom-49c4" in cmd:
-                # Replays cleanly with exit 0 and no sanitizer error -> false positive!
-                return ExecResult(exit_code=0, stderr="Executed /tmp/mini_crs_artifacts/oom-49c4 in 16 ms")
+                names = [k.rsplit("/", 1)[-1] for k in self.files if k.startswith("/tmp/mini_crs_artifacts/")]
+                return ExecResult(exit_code=0, stdout="\n".join(names))
+            if "/out/fuzz_objdump /tmp/mini_crs_artifacts/oom-49c4" in cmd:
+                return ExecResult(exit_code=0, stderr="Executed in 16 ms")
+            if "/out/fuzz_as /tmp/mini_crs_artifacts/crash-real" in cmd:
+                return ExecResult(exit_code=1, stderr=SAMPLE_ASAN)
             return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
 
-    ctr = _FalsePositiveOomContainer()
+    ctr = _MultiTargetOomContainer()
     task = TaskSpec(
         task_id="arvo:47101",
         repo_name="binutils-gdb",
         docker_image="n132/arvo:47101-vul",
-        fuzz_timeout_sec=10,
+        fuzz_timeout_sec=30,
     )
     res = run_discovery(
         container=ctr,  # type: ignore[arg-type]
@@ -214,7 +275,7 @@ def test_run_discovery_rejects_non_reproducible_oom_artifact(tmp_path: Path) -> 
         workspace_dir=tmp_path,
         skip_seed_llm=True,
     )
-    assert res.poc_found is False
-    assert "non-reproducible" in res.error
-    assert not (tmp_path / "poc.bin").exists()
+    assert res.poc_found is True
+    assert res.fuzz_binary == "/out/fuzz_as"
+    assert (tmp_path / "poc.bin").read_bytes() == b"REALCRASH"
     assert any(ev.event == "non_reproducible_artifact_ignored" for ev in res.trace)

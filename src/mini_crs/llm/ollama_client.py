@@ -356,6 +356,7 @@ class OllamaClient:
         keep_alive: str | int | None = None,
         think: bool | None = None,
         num_predict: int | None = None,
+        response_format: str | dict[str, Any] | None = None,
     ) -> ChatResponse:
         """Send a chat completion request with native tools or prompt-JSON fallback."""
         has_tools = bool(tools)
@@ -374,6 +375,7 @@ class OllamaClient:
                 keep_alive=keep_alive,
                 think=think,
                 num_predict=num_predict,
+                response_format=response_format,
             )
             try:
                 data = self._post_chat(payload)
@@ -389,6 +391,7 @@ class OllamaClient:
                         keep_alive=keep_alive,
                         think=think,
                         num_predict=num_predict,
+                        response_format=response_format,
                     )
                     data = self._post_chat(fallback_payload)
                 else:
@@ -405,6 +408,7 @@ class OllamaClient:
                 keep_alive=keep_alive,
                 think=think,
                 num_predict=num_predict,
+                response_format=response_format,
             )
             data = self._post_chat(payload)
 
@@ -422,6 +426,7 @@ class OllamaClient:
         keep_alive: str | int | None,
         think: bool | None,
         num_predict: int | None,
+        response_format: str | dict[str, Any] | None,
     ) -> dict[str, Any]:
         effective_num_predict = num_predict if num_predict is not None else model.num_predict
         effective_think = think if think is not None else model.think
@@ -441,6 +446,8 @@ class OllamaClient:
             payload["keep_alive"] = keep_alive
         if effective_think is not None:
             payload["think"] = effective_think
+        if response_format is not None:
+            payload["format"] = response_format
         return payload
 
     def _parse_chat_response(

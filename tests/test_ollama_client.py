@@ -166,12 +166,14 @@ def test_native_tool_chat_and_tok_per_sec() -> None:
             tools=SAMPLE_TOOLS,
             think=False,
             num_predict=512,
+            response_format="json",
         )
 
     assert len(captured) == 1
     assert captured[0]["options"]["num_ctx"] == 32768
     assert captured[0]["options"]["num_predict"] == 512
     assert captured[0]["think"] is False
+    assert captured[0]["format"] == "json"
     assert captured[0]["tools"] == SAMPLE_TOOLS
     assert resp.used_fallback_tools is False
     assert resp.tool_calls[0].name == "read_file"
