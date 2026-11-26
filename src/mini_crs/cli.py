@@ -305,6 +305,9 @@ def run_cmd(
     fuzz_timeout: Optional[int] = typer.Option(
         None, "--fuzz-timeout", min=1, help="Override Stage 1 libFuzzer timeout (seconds)"
     ),
+    fuzz_binary: Optional[str] = typer.Option(
+        None, "--fuzz-binary", help="Override target fuzz binary name/path in /out"
+    ),
     max_patch_turns: int = typer.Option(
         8, "--max-patch-turns", min=1, max=20, help="Max LLM turns per patch synthesis attempt"
     ),
@@ -346,6 +349,11 @@ def run_cmd(
     else:
         selected_tasks = tasks_cfg.tasks
 
+    if fuzz_binary:
+        selected_tasks = [
+            item.model_copy(update={"fuzz_binary": fuzz_binary}) for item in selected_tasks
+        ]
+
     db = TelemetryDB(resolved_db)
     docker_runner = DockerRunner()
 
@@ -356,23 +364,27 @@ def run_cmd(
     with OllamaClient(
         host=resolved_host, timeout_sec=models_cfg.default_timeout_sec
     ) as ollama_client:
-        summary = run_benchmark(
-            models_cfg=models_cfg,
-            tasks=selected_tasks,
-            model_name=target_model.name,
-            db=db,
-            ollama_client=ollama_client,
-            docker_runner=docker_runner,
-            workspaces_dir=workspaces_dir,
-            max_retries=max_retries,
-            fuzz_timeout_sec=fuzz_timeout,
-            max_patch_turns=max_patch_turns,
-            pull_if_missing=pull,
-            skip_seed_llm=skip_seed_llm,
-            respect_stage_overrides=respect_stage_overrides,
-            unload_after=unload_after,
-            log_fn=_log,
-        )
+        try:
+            summary = run_benchmark(
+                models_cfg=models_cfg,
+                tasks=selected_tasks,
+                model_name=target_model.name,
+                db=db,
+                ollama_client=ollama_client,
+                docker_runner=docker_runner,
+                workspaces_dir=workspaces_dir,
+                max_retries=max_retries,
+                fuzz_timeout_sec=fuzz_timeout,
+                max_patch_turns=max_patch_turns,
+                pull_if_missing=pull,
+                skip_seed_llm=skip_seed_llm,
+                respect_stage_overrides=respect_stage_overrides,
+                unload_after=unload_after,
+                log_fn=_log,
+            )
+        except OllamaError as exc:
+            console.print(f"[red][FAIL][/red] {exc}")
+            raise typer.Exit(code=1) from exc
 
     table = Table(
         title=f"Run {summary.run_id} | Model: {summary.model_name} ({summary.model_arch_label})"

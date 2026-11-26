@@ -332,6 +332,12 @@ def run_benchmark(
 ) -> BenchmarkRunSummary:
     """Execute the Stage 1 -> 3 pipeline across 1..N tasks for a single model."""
     primary_model = models_cfg.get_model(model_name)
+    ok, ping_info = ollama_client.ping()
+    if not ok:
+        raise OllamaError(
+            f"Ollama unreachable at {ollama_client.host}: {ping_info}. "
+            "Start Ollama before running mini-crs."
+        )
     resolved_workspaces = (workspaces_dir or (find_repo_root() / "workspaces")).resolve()
     resolved_workspaces.mkdir(parents=True, exist_ok=True)
 

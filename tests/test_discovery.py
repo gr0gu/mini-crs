@@ -334,3 +334,55 @@ def test_run_discovery_ignores_libfuzzer_fuzz_target_exited(tmp_path: Path) -> N
     assert (tmp_path / "poc.bin").read_bytes() == b"ASAN_TRIGGER"
     ignored = [ev for ev in res.trace if ev.event == "non_reproducible_artifact_ignored"]
     assert ignored and "non-bug libFuzzer exit/OOM" in str(ignored[0].detail.get("reason"))
+
+
+def test_run_discovery_allocates_fuzz_budget_across_all_small_targets(tmp_path: Path) -> None:
+    """LLM seed latency must not starve the 3rd fuzz target (e.g. yara rules_fuzzer)."""
+    executed_targets: list[str] = []
+
+    class _ThreeTargetContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            self.commands.append(cmd)
+            if "find /out" in cmd:
+                return ExecResult(
+                    exit_code=0,
+                    stdout="/out/elf_fuzzer\n/out/pe_fuzzer\n/out/rules_fuzzer\n",
+                )
+            if "*_seed_corpus.zip" in cmd:
+                return ExecResult(
+                    exit_code=0,
+                    stdout="/out/elf_fuzzer_seed_corpus.zip\n/out/pe_fuzzer_seed_corpus.zip\n",
+                )
+            if "if [ -f" in cmd and "-artifact_prefix=" not in cmd:
+                return ExecResult(exit_code=0, stdout="/src/rules_fuzzer.cc\n")
+            if "-artifact_prefix=/tmp/mini_crs_artifacts/" in cmd:
+                for name in ("elf_fuzzer", "pe_fuzzer", "rules_fuzzer"):
+                    if f"/out/{name} " in cmd:
+                        executed_targets.append(name)
+                return ExecResult(exit_code=0, duration_sec=20.0)
+            if "ls -1t /tmp/mini_crs_artifacts" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
+
+    ctr = _ThreeTargetContainer()
+    task = TaskSpec(
+        task_id="arvo:3938",
+        repo_name="yara",
+        docker_image="n132/arvo:3938-vul",
+        fuzz_timeout_sec=60,
+    )
+    res = run_discovery(
+        container=ctr,  # type: ignore[arg-type]
+        task=task,
+        workspace_dir=tmp_path,
+        skip_seed_llm=True,
+    )
+    assert res.poc_found is False
+    assert executed_targets == ["elf_fuzzer", "pe_fuzzer", "rules_fuzzer"]

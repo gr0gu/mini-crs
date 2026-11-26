@@ -547,23 +547,26 @@ def run_discovery(
     if not priority_set:
         priority_set = set(targets[:4])
 
-    fuzz_deadline = time.monotonic() + timeout_budget
+    fuzz_budget_remaining = float(timeout_budget)
     last_harness_path = ""
     last_seed_count = 0
     errors: list[str] = []
 
     for idx, fuzz_binary in enumerate(targets):
-        remaining = int(fuzz_deadline - time.monotonic())
+        remaining_int = int(fuzz_budget_remaining)
         if len(targets) == 1:
             slice_sec = timeout_budget
         else:
-            if remaining < 5:
+            if remaining_int < 3:
                 break
-            remaining_priority = max(
-                1,
-                sum(1 for t in targets[idx:] if t in priority_set),
-            )
-            slice_sec = min(remaining, max(12, remaining // remaining_priority))
+            if len(targets) <= 6:
+                remaining_slots = max(1, len(targets) - idx)
+                slice_sec = max(8, remaining_int // remaining_slots)
+            else:
+                remaining_priority = sum(1 for t in targets[idx:] if t in priority_set)
+                slots = remaining_priority if remaining_priority > 0 else max(1, len(targets) - idx)
+                slice_sec = max(10, remaining_int // slots)
+            slice_sec = min(remaining_int, slice_sec)
 
         harness_path = find_harness_for_binary(container, fuzz_binary, effective_source)
         last_harness_path = harness_path or last_harness_path
@@ -676,6 +679,8 @@ def run_discovery(
             "-print_final_stats=1 -rss_limit_mb=2048 $DICT_ARG"
         )
         fuzz_res = container.exec(dict_flag_cmd, timeout_sec=slice_sec + 30)
+        consumed = fuzz_res.duration_sec if fuzz_res.duration_sec > 0 else float(slice_sec)
+        fuzz_budget_remaining = max(0.0, fuzz_budget_remaining - consumed)
         _emit(
             log_fn,
             f"[Stage 1] {posixpath.basename(fuzz_binary)} finished in {fuzz_res.duration_sec:.1f}s (exit={fuzz_res.exit_code})",
@@ -703,6 +708,7 @@ def run_discovery(
             part for part in (fuzz_res.stderr, fuzz_res.stdout) if part and part.strip()
         ).strip()
 
+        last_ignore_reason = "non-reproducible"
         for artifact_name in candidates[:5]:
             artifact_container_path = f"{artifacts_dir}/{artifact_name}"
             replay_res = container.exec(
@@ -719,6 +725,7 @@ def run_discovery(
             )
             if not reproduced:
                 reason = "non-bug libFuzzer exit/OOM" if is_non_bug_exit else "exit=0, no sanitizer error"
+                last_ignore_reason = reason
                 _emit(
                     log_fn,
                     f"[Stage 1] Ignoring artifact {artifact_name} ({reason})",
@@ -793,7 +800,7 @@ def run_discovery(
             )
 
         errors.append(
-            f"{posixpath.basename(fuzz_binary)}: artifact(s) {', '.join(candidates[:5])} exited cleanly on replay (non-reproducible)"
+            f"{posixpath.basename(fuzz_binary)}: ignored {', '.join(candidates[:5])} ({last_ignore_reason})"
         )
 
     return DiscoveryResult(
