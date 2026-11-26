@@ -390,6 +390,10 @@ def test_run_discovery_allocates_fuzz_budget_across_all_small_targets(tmp_path: 
 
 def test_discovery_filters_afl_tools_and_runs_afl_driver(tmp_path: Path) -> None:
     class _AflContainer(_DiscoveryFakeContainer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exec_calls: list[tuple[str, dict[str, str] | None]] = []
+
         def exec(
             self,
             command: str | list[str],
@@ -399,6 +403,7 @@ def test_discovery_filters_afl_tools_and_runs_afl_driver(tmp_path: Path) -> None
         ) -> ExecResult:
             cmd = command if isinstance(command, str) else " ".join(command)
             self.commands.append(cmd)
+            self.exec_calls.append((cmd, env))
             if "find /out" in cmd:
                 return ExecResult(
                     exit_code=0,
@@ -439,3 +444,76 @@ def test_discovery_filters_afl_tools_and_runs_afl_driver(tmp_path: Path) -> None
     assert res.fuzz_binary == "/out/file-fuzzer"
     assert (tmp_path / "poc.bin").read_bytes() == b"HEIFCRASH"
     assert any(ev.detail.get("driver") == "afl" for ev in res.trace if ev.event == "libfuzzer_finished")
+
+    afl_calls = [(cmd, env) for cmd, env in ctr.exec_calls if "mini_crs_afl_out" in cmd]
+    assert len(afl_calls) == 1
+    afl_cmd, afl_env = afl_calls[0]
+    assert afl_env == {"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1:symbolize=0"}
+    assert "symbolize=0" in afl_cmd
+    assert "|| AFL_RC=$?" in afl_cmd
+    assert "|| true" not in afl_cmd
+
+    replay_calls = [
+        (cmd, env)
+        for cmd, env in ctr.exec_calls
+        if "/out/file-fuzzer /tmp/mini_crs_artifacts/crash-id:000000" in cmd
+    ]
+    assert len(replay_calls) == 1
+    assert replay_calls[0][1] is None
+
+
+def test_discovery_surfaces_afl_abort_without_true_masking(tmp_path: Path) -> None:
+    class _FailingAflContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            self.commands.append(cmd)
+            if "find /out" in cmd:
+                return ExecResult(exit_code=0, stdout="/out/afl-fuzz\n/out/file-fuzzer\n")
+            if "*_seed_corpus.zip" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            if "__AFL_DRIVER__" in cmd:
+                return ExecResult(exit_code=0, stdout="__AFL_DRIVER__\n")
+            if "if [ -f" in cmd and "mini_crs_afl_out" not in cmd:
+                return ExecResult(exit_code=0, stdout="/src/libheif/file_fuzzer.cc\n")
+            if "mini_crs_afl_out" in cmd:
+                return ExecResult(
+                    exit_code=1,
+                    duration_sec=0.2,
+                    stdout=(
+                        "\x1b[1;91m[-] PROGRAM ABORT : Whoa, your ASAN_OPTIONS look weird\n"
+                        "\x1b[0m         Location : check_asan_opts(), afl-fuzz.c:6952\n"
+                    ),
+                )
+            if "ls -1t /tmp/mini_crs_artifacts" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
+
+    ctr = _FailingAflContainer()
+    task = TaskSpec(
+        task_id="arvo:24993",
+        repo_name="libheif",
+        docker_image="n132/arvo:24993-vul",
+        fuzz_timeout_sec=30,
+    )
+    res = run_discovery(
+        container=ctr,  # type: ignore[arg-type]
+        task=task,
+        workspace_dir=tmp_path,
+        skip_seed_llm=True,
+    )
+    assert res.poc_found is False
+    assert res.error is not None
+    assert "exit=1" in res.error
+    assert "PROGRAM ABORT : Whoa, your ASAN_OPTIONS look weird" in res.error
+    assert "\x1b[" not in res.error
+    assert any(
+        ev.detail.get("driver") == "afl" and ev.detail.get("exit_code") == 1
+        for ev in res.trace
+        if ev.event == "libfuzzer_finished"
+    )

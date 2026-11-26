@@ -690,6 +690,9 @@ def run_discovery(
             )
             afl_out = "/tmp/mini_crs_afl_out"
             q_afl_out = shlex.quote(afl_out)
+            # afl-fuzz 2.56b aborts immediately if ASAN_OPTIONS enables symbolize=1;
+            # override symbolize=0 while fuzzing, then replay any crashes with default symbolize=1.
+            afl_fuzz_env = {"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1:symbolize=0"}
             fuzz_cmd = (
                 f"rm -rf {q_afl_out} && mkdir -p {q_afl_out}; "
                 f"for f in {q_corpus}/*; do [ -f \"$f\" ] || continue; "
@@ -699,15 +702,20 @@ def run_discovery(
                 "AFL_BIN=\"$(command -v afl-fuzz 2>/dev/null || echo /out/afl-fuzz)\"; "
                 "if [ -x \"$AFL_BIN\" ]; then "
                 f"DICT_ARG=''; if [ -f {shlex.quote(dict_path)} ]; then DICT_ARG=\"-x {dict_path}\"; fi; "
+                "AFL_RC=0; "
+                "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=0 "
                 "AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_NO_AFFINITY=1 "
-                f"timeout -k 5 {slice_sec} \"$AFL_BIN\" -i {q_corpus} -o {q_afl_out} -m none -t 1000+ $DICT_ARG {q_fuzz} @@ || true; "
+                f"timeout -k 5 {slice_sec} \"$AFL_BIN\" -i {q_corpus} -o {q_afl_out} -m none -t 1000+ $DICT_ARG {q_fuzz} @@ || AFL_RC=$?; "
                 f"for c in $(find {q_afl_out} -path '*/crashes/id:*' -type f 2>/dev/null | head -n 10); do "
                 f"cp \"$c\" {q_artifacts}/crash-$(basename \"$c\"); "
                 "done; "
+                f"if [ \"$AFL_RC\" -ne 0 ] && [ \"$AFL_RC\" -ne 124 ] && [ \"$AFL_RC\" -ne 137 ] && [ -z \"$(ls -A {q_artifacts} 2>/dev/null)\" ]; then "
+                "exit \"$AFL_RC\"; "
+                "fi; "
                 "fi; "
                 "fi"
             )
-            fuzz_res = container.exec(fuzz_cmd, timeout_sec=slice_sec + 30)
+            fuzz_res = container.exec(fuzz_cmd, env=afl_fuzz_env, timeout_sec=slice_sec + 30)
         else:
             _emit(
                 log_fn,
@@ -747,10 +755,20 @@ def run_discovery(
         candidates = _ordered_crash_artifacts(art_res.stdout.splitlines())
         if not candidates:
             err_tail = ""
-            if fuzz_res.exit_code not in (0, 124) and fuzz_res.stderr.strip():
-                last_line = fuzz_res.stderr.strip().splitlines()[-1][:160]
+            err_output = "\n".join(
+                part.strip() for part in (fuzz_res.stderr, fuzz_res.stdout) if part and part.strip()
+            )
+            if fuzz_res.exit_code not in (0, 124) and err_output:
+                clean_lines = [
+                    re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", ln).strip()
+                    for ln in err_output.splitlines()
+                ]
+                non_empty = [ln for ln in clean_lines if ln]
+                abort_lines = [ln for ln in non_empty if "PROGRAM ABORT" in ln]
+                last_line = (abort_lines[-1] if abort_lines else non_empty[-1])[:160]
                 err_tail = f" - {last_line}"
-                _emit(log_fn, f"[Stage 1] {posixpath.basename(fuzz_binary)} stderr: {last_line}")
+                stream_label = "stderr" if fuzz_res.stderr.strip() else "output"
+                _emit(log_fn, f"[Stage 1] {posixpath.basename(fuzz_binary)} {stream_label}: {last_line}")
             errors.append(
                 f"{posixpath.basename(fuzz_binary)}: no artifact (exit={fuzz_res.exit_code}{err_tail})"
             )
