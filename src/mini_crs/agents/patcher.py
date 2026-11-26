@@ -332,8 +332,13 @@ def generate_patch(
     for turn in range(1, max_turns + 1):
         turns_used = turn
         if log_fn is not None:
+            think_tag = (
+                f" (think={'on' if model.think else 'off'})"
+                if turn == 1 and model.think is not None
+                else ""
+            )
             log_fn(
-                f"[Stage 2] Attempt {attempt_index}, turn {turn}/{max_turns} -> calling {model.name}..."
+                f"[Stage 2] Attempt {attempt_index}, turn {turn}/{max_turns} -> calling {model.name}{think_tag}..."
             )
         turn_start = time.monotonic()
         try:
@@ -362,9 +367,10 @@ def generate_patch(
 
         tool_names = [tc.name for tc in resp.tool_calls]
         if log_fn is not None:
+            think_info = f", think_len={len(resp.thinking)}" if resp.thinking else ""
             log_fn(
                 f"[Stage 2] Turn {turn}/{max_turns} finished in {turn_dur:.1f}s "
-                f"({resp.total_tokens} tok, {resp.tokens_per_sec:.1f} tok/s, tools={tool_names or 'none'})"
+                f"({resp.total_tokens} tok, {resp.tokens_per_sec:.1f} tok/s, tools={tool_names or 'none'}{think_info})"
             )
 
         trace.append(

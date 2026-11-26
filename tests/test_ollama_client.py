@@ -311,3 +311,40 @@ def test_check_models_and_unload_model() -> None:
         "/api/generate",
         {"model": "gemma4:12b-mlx", "prompt": "", "keep_alive": 0},
     )
+
+
+def test_runtime_auto_fallback_on_does_not_support_thinking_and_caching() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if "think" in body:
+            return httpx.Response(
+                400,
+                json={"error": "model does not support thinking"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "message": {"role": "assistant", "content": "No-think ok"},
+                "prompt_eval_count": 20,
+                "eval_count": 10,
+                "eval_duration": 250_000_000,
+            },
+        )
+
+    spec = _xploiter_spec().model_copy(update={"name": "no-think-model:latest", "think": True})
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        client = OllamaClient(http_client=http_client)
+        resp1 = client.chat(spec, [{"role": "user", "content": "Hi"}])
+        resp2 = client.chat(spec, [{"role": "user", "content": "Again"}])
+
+    assert len(calls) == 3
+    assert calls[0]["think"] is True
+    assert "think" not in calls[1]
+    assert "think" not in calls[2]
+    assert resp1.content == "No-think ok"
+    assert resp2.content == "No-think ok"

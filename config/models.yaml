@@ -1,5 +1,5 @@
 ollama_host: "http://localhost:11434"
-default_timeout_sec: 120
+default_timeout_sec: 180
 
 # Optional per-stage model overrides (null = use the active run's model).
 # Example later: discovery: "gemma4:12b-mlx", patcher: "qwen3:30b"
@@ -14,11 +14,12 @@ models:
     arch_label: "12B MLX"
     runtime: "MLX"
     num_ctx: 32768
-    num_predict: 2048
+    num_predict: 4096
     supports_native_tools: true
     thinking_format: "gemma4"
+    think: true
     temperature: 0.2
-    notes: "Apple MLX native | 256K ctx | Generalist fast baseline"
+    notes: "Apple MLX native | 256K ctx | Generalist baseline (Stage 2 thinking on)"
 
   - name: "xploiter/the-xploiter:latest"
     enabled: true
@@ -40,6 +41,7 @@ models:
     num_predict: 4096
     supports_native_tools: true
     thinking_format: "gemma4"
+    think: true
     temperature: 0.2
     notes: "Apple MLX MoE (A4B) | 256K ctx | High-efficiency MLX reasoning"
 
@@ -51,5 +53,6 @@ models:
     num_predict: 4096
     supports_native_tools: true
     thinking_format: "qwen3"
+    think: true
     temperature: 0.2
     notes: "Qwen3 MoE (30.5B) | 32K+ ctx | High-capacity MoE reasoning"

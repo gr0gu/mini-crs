@@ -105,6 +105,13 @@ def _persist_trace(workspace_dir: Path, trace: list[TraceEvent]) -> str:
     return trace_payload
 
 
+def _apply_think_override(spec: ModelSpec, think_override: bool | None) -> ModelSpec:
+    """Apply optional `--think/--no-think` override only to thinking-capable models."""
+    if think_override is None or spec.thinking_format == "none":
+        return spec
+    return spec.model_copy(update={"think": think_override})
+
+
 def run_single_task(
     *,
     db: TelemetryDB,
@@ -121,6 +128,7 @@ def run_single_task(
     pull_if_missing: bool = False,
     skip_seed_llm: bool = False,
     respect_stage_overrides: bool = True,
+    think: bool | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> tuple[TaskRunSummary, bool]:
     """Execute Stages 1 -> 3 for one task and log telemetry to SQLite.
@@ -136,10 +144,13 @@ def run_single_task(
         primary_model_name,
         respect_stage_overrides=respect_stage_overrides,
     )
-    patcher_model = models_cfg.resolve_stage_model(
-        "patcher",
-        primary_model_name,
-        respect_stage_overrides=respect_stage_overrides,
+    patcher_model = _apply_think_override(
+        models_cfg.resolve_stage_model(
+            "patcher",
+            primary_model_name,
+            respect_stage_overrides=respect_stage_overrides,
+        ),
+        think,
     )
     effective_retries = task.max_retries if max_retries is None else max(0, int(max_retries))
     if log_fn is not None:
@@ -337,6 +348,7 @@ def run_benchmark(
     pull_if_missing: bool = False,
     skip_seed_llm: bool = False,
     respect_stage_overrides: bool = True,
+    think: bool | None = None,
     unload_after: bool = False,
     log_fn: Callable[[str], None] | None = None,
 ) -> BenchmarkRunSummary:
@@ -378,6 +390,7 @@ def run_benchmark(
                 pull_if_missing=pull_if_missing,
                 skip_seed_llm=skip_seed_llm,
                 respect_stage_overrides=respect_stage_overrides,
+                think=think,
                 log_fn=log_fn,
             )
             summaries.append(summary)
@@ -431,6 +444,7 @@ def run_sweep(
     pull_if_missing: bool = False,
     skip_seed_llm: bool = False,
     respect_stage_overrides: bool = False,
+    think: bool | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> SweepSummary:
     """Run pilot tasks sequentially across selected models with keep_alive=0 unloading & pruning."""
@@ -490,6 +504,7 @@ def run_sweep(
             pull_if_missing=pull_if_missing,
             skip_seed_llm=skip_seed_llm,
             respect_stage_overrides=respect_stage_overrides,
+            think=think,
             unload_after=True,
             log_fn=log_fn,
         )

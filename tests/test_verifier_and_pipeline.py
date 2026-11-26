@@ -478,3 +478,97 @@ def test_run_sweep_unloads_models_and_prunes_containers(tmp_path: Path, monkeypa
     )
     assert cli_res.exit_code == 0, cli_res.output
     assert "Sweep Comparison Summary" in cli_res.stdout
+
+
+def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> None:
+    chat_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "gemma4:12b-mlx"},
+                        {"name": "xploiter/the-xploiter:latest"},
+                    ]
+                },
+            )
+        if request.url.path == "/api/generate":
+            return httpx.Response(200, json={"done": True})
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.40.18"})
+        body = json.loads(request.content.decode("utf-8"))
+        chat_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "message": {"role": "assistant", "content": f"```diff\n{SAMPLE_PATCH}```"},
+                "prompt_eval_count": 50,
+                "eval_count": 20,
+                "eval_duration": 500_000_000,
+            },
+        )
+
+    fake_docker = _FakeDockerRunner()
+
+    class _MockOllama:
+        def __init__(self, **_: Any) -> None:
+            self._inner = OllamaClient(
+                http_client=httpx.Client(
+                    base_url="http://localhost:11434",
+                    transport=httpx.MockTransport(handler),
+                )
+            )
+
+        def __enter__(self) -> OllamaClient:
+            return self._inner
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
+    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllama)
+
+    runner = CliRunner()
+    res_no_think = runner.invoke(
+        app,
+        [
+            "run",
+            "--model",
+            "gemma4:12b-mlx",
+            "--task",
+            "arvo:47101",
+            "--no-think",
+            "--db-path",
+            str(tmp_path / "run_nothink.db"),
+            "--workspaces-dir",
+            str(tmp_path / "ws_nothink"),
+            "--skip-seed-llm",
+        ],
+    )
+    assert res_no_think.exit_code == 0, res_no_think.output
+    assert chat_bodies[0]["model"] == "gemma4:12b-mlx"
+    assert chat_bodies[0]["think"] is False
+
+    chat_bodies.clear()
+    res_sweep_think = runner.invoke(
+        app,
+        [
+            "sweep",
+            "--task",
+            "arvo:47101",
+            "--think",
+            "--db-path",
+            str(tmp_path / "sweep_think.db"),
+            "--workspaces-dir",
+            str(tmp_path / "ws_think"),
+            "--skip-seed-llm",
+        ],
+    )
+    assert res_sweep_think.exit_code == 0, res_sweep_think.output
+    gemma_calls = [b for b in chat_bodies if b["model"] == "gemma4:12b-mlx"]
+    xploiter_calls = [b for b in chat_bodies if b["model"] == "xploiter/the-xploiter:latest"]
+    assert gemma_calls and gemma_calls[0]["think"] is True
+    assert xploiter_calls and "think" not in xploiter_calls[0]

@@ -27,10 +27,17 @@ def test_models_yaml_active_and_staged_matrix() -> None:
         "xploiter/the-xploiter:latest",
     ]
 
+    gemma4 = cfg.get_model("gemma4:12b-mlx")
+    assert gemma4.enabled is True
+    assert gemma4.think is True
+    assert gemma4.num_predict == 4096
+
     xploiter = cfg.get_model("xploiter/the-xploiter:latest")
     assert xploiter.enabled is True
     assert xploiter.num_ctx == 16384
     assert xploiter.supports_native_tools is False
+    assert xploiter.thinking_format == "none"
+    assert xploiter.think is None
     assert xploiter.runtime == "GGUF"
     # `:latest` normalization resolves both bare and tagged names
     assert cfg.get_model("xploiter/the-xploiter").name == "xploiter/the-xploiter:latest"
@@ -39,6 +46,8 @@ def test_models_yaml_active_and_staged_matrix() -> None:
         staged = cfg.get_model(name)
         assert staged.enabled is False
         assert staged.num_ctx == 32768
+        assert staged.num_predict == 4096
+        assert staged.think is True
         assert staged.supports_native_tools is True
 
 
@@ -87,6 +96,7 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
     assert res_models.exit_code == 0
     assert "Active" in res_models.stdout
     assert "gemma4:12b-mlx" in res_models.stdout
+    assert "gemma4:on" in res_models.stdout
     assert "xploiter/the-xploiter:latest" in res_models.stdout
     assert "gemma4:26b-mlx" in res_models.stdout
 

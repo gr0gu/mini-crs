@@ -265,6 +265,7 @@ class OllamaClient:
             timeout=httpx.Timeout(timeout_sec),
         )
         self._fallback_models: set[str] = set()
+        self._no_think_models: set[str] = set()
 
     def __enter__(self) -> OllamaClient:
         return self
@@ -366,12 +367,19 @@ class OllamaClient:
             and model.name not in self._fallback_models
         )
 
-        used_fallback = False
-        if use_native_tools:
+        used_fallback = bool(has_tools and not use_native_tools)
+        request_messages = (
+            prepare_fallback_messages(messages, tools or [])
+            if used_fallback
+            else messages
+        )
+        request_tools = tools if use_native_tools else None
+
+        while True:
             payload = self._build_chat_payload(
                 model=model,
-                messages=messages,
-                tools=tools,
+                messages=request_messages,
+                tools=request_tools,
                 keep_alive=keep_alive,
                 think=think,
                 num_predict=num_predict,
@@ -379,38 +387,22 @@ class OllamaClient:
             )
             try:
                 data = self._post_chat(payload)
+                break
             except OllamaError as exc:
-                if "does not support tools" in str(exc).lower():
+                err_lower = str(exc).lower()
+                if request_tools is not None and "does not support tools" in err_lower:
                     self._fallback_models.add(model.name)
                     used_fallback = True
-                    fallback_messages = prepare_fallback_messages(messages, tools or [])
-                    fallback_payload = self._build_chat_payload(
-                        model=model,
-                        messages=fallback_messages,
-                        tools=None,
-                        keep_alive=keep_alive,
-                        think=think,
-                        num_predict=num_predict,
-                        response_format=response_format,
-                    )
-                    data = self._post_chat(fallback_payload)
-                else:
-                    raise
-        else:
-            request_messages = messages
-            if has_tools:
-                used_fallback = True
-                request_messages = prepare_fallback_messages(messages, tools or [])
-            payload = self._build_chat_payload(
-                model=model,
-                messages=request_messages,
-                tools=None,
-                keep_alive=keep_alive,
-                think=think,
-                num_predict=num_predict,
-                response_format=response_format,
-            )
-            data = self._post_chat(payload)
+                    request_tools = None
+                    request_messages = prepare_fallback_messages(messages, tools or [])
+                    continue
+                if "think" in payload and (
+                    "does not support think" in err_lower
+                    or "thinking is not supported" in err_lower
+                ):
+                    self._no_think_models.add(model.name)
+                    continue
+                raise
 
         return self._parse_chat_response(
             model=model,
@@ -444,7 +436,9 @@ class OllamaClient:
             payload["tools"] = tools
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
-        if effective_think is not None:
+        if effective_think is not None and not (
+            effective_think and model.name in self._no_think_models
+        ):
             payload["think"] = effective_think
         if response_format is not None:
             payload["format"] = response_format

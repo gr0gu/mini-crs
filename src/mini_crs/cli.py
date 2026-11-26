@@ -60,11 +60,16 @@ def list_models(
     table.add_column("Runtime")
     table.add_column("num_ctx", justify="right")
     table.add_column("Tool Mode")
-    table.add_column("Thinking")
+    table.add_column("Thinking", no_wrap=True)
 
     for spec in specs:
         tool_mode = "native" if spec.supports_native_tools else "prompt-json"
         active_label = "[green]yes[/green]" if spec.enabled else "[dim]staged[/dim]"
+        think_label = (
+            f"{spec.thinking_format}:{'on' if spec.think else 'off'}"
+            if spec.think is not None and spec.thinking_format != "none"
+            else spec.thinking_format
+        )
         table.add_row(
             spec.name,
             active_label,
@@ -72,7 +77,7 @@ def list_models(
             spec.runtime,
             str(spec.num_ctx),
             tool_mode,
-            spec.thinking_format,
+            think_label,
         )
     console.print(table)
 
@@ -322,6 +327,11 @@ def run_cmd(
         "--respect-stage-overrides/--no-respect-stage-overrides",
         help="Honor stage_models overrides from config/models.yaml",
     ),
+    think: Optional[bool] = typer.Option(
+        None,
+        "--think/--no-think",
+        help="Override Stage 2 thinking mode (default: use models.yaml preset)",
+    ),
     unload_after: bool = typer.Option(
         False,
         "--unload-after/--no-unload-after",
@@ -379,6 +389,7 @@ def run_cmd(
                 pull_if_missing=pull,
                 skip_seed_llm=skip_seed_llm,
                 respect_stage_overrides=respect_stage_overrides,
+                think=think,
                 unload_after=unload_after,
                 log_fn=_log,
             )
@@ -479,6 +490,11 @@ def sweep_cmd(
         "--respect-stage-overrides/--no-respect-stage-overrides",
         help="Honor stage_models overrides (disabled by default during model-vs-model sweeps)",
     ),
+    think: Optional[bool] = typer.Option(
+        None,
+        "--think/--no-think",
+        help="Override Stage 2 thinking mode for thinking-capable models",
+    ),
 ) -> None:
     """Sweep pilot tasks sequentially across configured Ollama models with unloading & pruning."""
     models_cfg = load_models_config(models_config)
@@ -527,6 +543,7 @@ def sweep_cmd(
                 pull_if_missing=pull,
                 skip_seed_llm=skip_seed_llm,
                 respect_stage_overrides=respect_stage_overrides,
+                think=think,
                 log_fn=_log,
             )
         except (OllamaError, KeyError, ValueError) as exc:
