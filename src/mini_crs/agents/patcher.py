@@ -331,21 +331,26 @@ def generate_patch(
 
     for turn in range(1, max_turns + 1):
         turns_used = turn
+        is_final_turn = max_turns >= 3 and turn == max_turns
+        turn_tools = None if is_final_turn else toolset.schemas
+        turn_think = False if (is_final_turn and model.thinking_format != "none") else None
         if log_fn is not None:
-            think_tag = (
-                f" (think={'on' if model.think else 'off'})"
-                if turn == 1 and model.think is not None
-                else ""
-            )
+            if is_final_turn:
+                turn_label = " (final diff turn, think=off)" if turn_think is False else " (final diff turn)"
+            elif turn == 1 and model.think is not None:
+                turn_label = f" (think={'on' if model.think else 'off'})"
+            else:
+                turn_label = ""
             log_fn(
-                f"[Stage 2] Attempt {attempt_index}, turn {turn}/{max_turns} -> calling {model.name}{think_tag}..."
+                f"[Stage 2] Attempt {attempt_index}, turn {turn}/{max_turns} -> calling {model.name}{turn_label}..."
             )
         turn_start = time.monotonic()
         try:
             resp = ollama_client.chat(
                 model=model,
                 messages=messages,
-                tools=toolset.schemas,
+                tools=turn_tools,
+                think=turn_think,
             )
         except OllamaError as exc:
             last_error = f"Ollama chat failed on turn {turn}: {exc}"
@@ -368,9 +373,11 @@ def generate_patch(
         tool_names = [tc.name for tc in resp.tool_calls]
         if log_fn is not None:
             think_info = f", think_len={len(resp.thinking)}" if resp.thinking else ""
+            content_info = f", content_len={len(resp.content)}" if not tool_names else ""
             log_fn(
                 f"[Stage 2] Turn {turn}/{max_turns} finished in {turn_dur:.1f}s "
-                f"({resp.total_tokens} tok, {resp.tokens_per_sec:.1f} tok/s, tools={tool_names or 'none'}{think_info})"
+                f"({resp.total_tokens} tok, {resp.tokens_per_sec:.1f} tok/s, "
+                f"tools={tool_names or 'none'}{content_info}{think_info})"
             )
 
         trace.append(
@@ -503,7 +510,12 @@ def generate_patch(
                 log_fn=log_fn,
             )
 
-        messages.append({"role": "assistant", "content": resp.content})
+        messages.append(
+            {
+                "role": "assistant",
+                "content": resp.content.strip() or "(no patch output emitted)",
+            }
+        )
         if turn < max_turns:
             messages.append(
                 {

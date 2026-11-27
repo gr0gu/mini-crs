@@ -338,3 +338,84 @@ def test_generate_patch_via_edit_file_collects_git_diff(tmp_path: Path) -> None:
         ev.event == "patch_extracted" and ev.detail.get("source") == "git_diff"
         for ev in res.trace
     )
+
+
+def test_generate_patch_final_turn_disables_tools_and_thinking(tmp_path: Path) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        turn = len(seen_payloads)
+        if turn < 3:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gemma4:12b-mlx",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "thinking": "Reasoning before reading code",
+                        "tool_calls": [
+                            {
+                                "id": f"tc_{turn}",
+                                "function": {
+                                    "name": "search_code",
+                                    "arguments": {"query": "end = buf"},
+                                },
+                            }
+                        ],
+                    },
+                    "prompt_eval_count": 100,
+                    "eval_count": 20,
+                    "eval_duration": 500_000_000,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemma4:12b-mlx",
+                "message": {
+                    "role": "assistant",
+                    "content": f"```diff\n{VALID_DIFF}```",
+                },
+                "prompt_eval_count": 150,
+                "eval_count": 35,
+                "eval_duration": 750_000_000,
+            },
+        )
+
+    asan = AsanReport(crash_type="heap-buffer-overflow", formatted_summary="overflow")
+    model = ModelSpec(
+        name="gemma4:12b-mlx",
+        arch_label="12B MLX",
+        runtime="MLX",
+        num_ctx=32768,
+        supports_native_tools=True,
+        thinking_format="gemma4",
+        think=True,
+    )
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils-gdb",
+        docker_image="n132/arvo:47101-vul",
+    )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        ollama = OllamaClient(http_client=http_client)
+        res = generate_patch(
+            container=_PatcherFakeContainer(),  # type: ignore[arg-type]
+            ollama_client=ollama,
+            model=model,
+            task=task,
+            asan_report=asan,
+            workspace_dir=tmp_path,
+            max_turns=3,
+        )
+
+    assert res.patch_generated is True
+    assert res.turns_used == 3
+    assert seen_payloads[0]["think"] is True and "tools" in seen_payloads[0]
+    assert seen_payloads[1]["think"] is True and "tools" in seen_payloads[1]
+    assert seen_payloads[2]["think"] is False and "tools" not in seen_payloads[2]

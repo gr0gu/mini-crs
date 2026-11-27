@@ -17,9 +17,9 @@ models:
     num_predict: 4096
     supports_native_tools: true
     thinking_format: "gemma4"
-    think: true
+    think: false
     temperature: 0.2
-    notes: "Apple MLX native | 256K ctx | Generalist baseline (Stage 2 thinking on)"
+    notes: "Apple MLX native | 256K ctx | Fast baseline (--think enables Stage 2 reasoning)"
 
   - name: "xploiter/the-xploiter:latest"
     enabled: true

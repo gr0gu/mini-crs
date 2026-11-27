@@ -553,6 +553,27 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
     assert chat_bodies[0]["think"] is False
 
     chat_bodies.clear()
+    res_think_run = runner.invoke(
+        app,
+        [
+            "run",
+            "--model",
+            "gemma4:12b-mlx",
+            "--task",
+            "arvo:47101",
+            "--think",
+            "--db-path",
+            str(tmp_path / "run_think.db"),
+            "--workspaces-dir",
+            str(tmp_path / "ws_think_run"),
+            "--skip-seed-llm",
+        ],
+    )
+    assert res_think_run.exit_code == 0, res_think_run.output
+    assert chat_bodies[0]["model"] == "gemma4:12b-mlx"
+    assert chat_bodies[0]["think"] is True
+
+    chat_bodies.clear()
     res_sweep_think = runner.invoke(
         app,
         [
