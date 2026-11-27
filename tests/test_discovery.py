@@ -517,3 +517,29 @@ def test_discovery_surfaces_afl_abort_without_true_masking(tmp_path: Path) -> No
         for ev in res.trace
         if ev.event == "libfuzzer_finished"
     )
+
+
+def test_find_harness_matches_token_in_multi_target_repo() -> None:
+    class _MultiHarnessContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            if "if [ -f" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            if "LLVMFuzzerTestOneInput" in cmd:
+                return ExecResult(
+                    exit_code=0,
+                    stdout=(
+                        "/src/libpng/contrib/oss-fuzz/libpng_read_fuzzer.cc:12:extern \"C\" int LLVMFuzzerTestOneInput(\n"
+                        "/src/imagemagick/Magick++/fuzz/encoder_png_fuzzer.cc:20:extern \"C\" int LLVMFuzzerTestOneInput(\n"
+                    ),
+                )
+            return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
+
+    harness = find_harness_for_binary(_MultiHarnessContainer(), "/out/coder_PNG_fuzzer", "/src")  # type: ignore[arg-type]
+    assert harness == "/src/imagemagick/Magick++/fuzz/encoder_png_fuzzer.cc"

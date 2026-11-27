@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import time
@@ -328,15 +329,30 @@ def generate_patch(
     tok_samples: list[float] = []
     turns_used = 0
     last_error = ""
+    read_only_tools = {"read_file", "search_code", "list_files", "list_symbols"}
+    seen_read_calls: set[tuple[str, str]] = set()
+    edit_only_tools = [
+        s for s in toolset.schemas if s.get("function", {}).get("name") == "edit_file"
+    ]
 
     for turn in range(1, max_turns + 1):
         turns_used = turn
         is_final_turn = max_turns >= 3 and turn == max_turns
-        turn_tools = None if is_final_turn else toolset.schemas
+        is_edit_only_turn = (
+            max_turns >= 4 and turn == max_turns - 1 and not edited_via_tool and bool(edit_only_tools)
+        )
+        if is_final_turn:
+            turn_tools = None
+        elif is_edit_only_turn:
+            turn_tools = edit_only_tools
+        else:
+            turn_tools = toolset.schemas
         turn_think = False if (is_final_turn and model.thinking_format != "none") else None
         if log_fn is not None:
             if is_final_turn:
                 turn_label = " (final diff turn, think=off)" if turn_think is False else " (final diff turn)"
+            elif is_edit_only_turn:
+                turn_label = " (edit_file only)"
             elif turn == 1 and model.think is not None:
                 turn_label = f" (think={'on' if model.think else 'off'})"
             else:
@@ -415,9 +431,20 @@ def generate_patch(
                 }
             )
             for tc in resp.tool_calls:
-                tool_output = toolset.execute(tc.name, tc.arguments)
-                if tc.name == "edit_file" and tool_output.startswith("[edit_file OK:"):
-                    edited_via_tool = True
+                call_key: tuple[str, str] | None = None
+                if tc.name in read_only_tools:
+                    call_key = (tc.name, json.dumps(tc.arguments, sort_keys=True, default=str))
+                if call_key is not None and call_key in seen_read_calls:
+                    tool_output = (
+                        f"[Duplicate {tc.name} call skipped — identical arguments were already executed "
+                        "earlier in this attempt. Inspect a different range or call `edit_file` NOW to fix the bug.]"
+                    )
+                else:
+                    if call_key is not None:
+                        seen_read_calls.add(call_key)
+                    tool_output = toolset.execute(tc.name, tc.arguments)
+                    if tc.name == "edit_file" and tool_output.startswith("[edit_file OK:"):
+                        edited_via_tool = True
                 trace.append(
                     TraceEvent(
                         stage="patcher",

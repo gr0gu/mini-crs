@@ -9,7 +9,11 @@ from typing import Any
 import httpx
 from typer.testing import CliRunner
 
-from mini_crs.agents.verifier import verify_patch
+from mini_crs.agents.verifier import (
+    _recount_patch_hunks,
+    apply_patch_in_container,
+    verify_patch,
+)
 from mini_crs.cli import app
 from mini_crs.config import ModelsConfig, ModelSpec, TaskSpec
 from mini_crs.db import TelemetryDB
@@ -593,3 +597,51 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
     xploiter_calls = [b for b in chat_bodies if b["model"] == "xploiter/the-xploiter:latest"]
     assert gemma_calls and gemma_calls[0]["think"] is True
     assert xploiter_calls and "think" not in xploiter_calls[0]
+
+
+def test_recount_patch_hunks_repairs_malformed_counts_in_apply() -> None:
+    miscounted = (
+        "--- a/src/magic.c\n"
+        "+++ b/src/magic.c\n"
+        "@@ -42,9 +42,10 @@\n"
+        " int x = 0;\n"
+        "\n"
+        "+int y = 1;\n"
+        " return x;\n"
+    )
+    recounted = _recount_patch_hunks(miscounted)
+    assert "@@ -42,3 +42,4 @@" in recounted
+    assert "\n \n+int y = 1;\n" in recounted
+
+    class _StrictPatchContainer:
+        def __init__(self) -> None:
+            self.files: dict[str, bytes] = {}
+
+        def copy_bytes_to(self, path: str, data: bytes, mode: int = 0o644) -> None:
+            self.files[path] = data
+
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            content = self.files.get("/tmp/mini_crs_fix.patch", b"").decode("utf-8", errors="replace")
+            if ("patch --dry-run" in cmd or "git apply --check" in cmd) and "@@ -42,3 +42,4 @@" in content:
+                return ExecResult(exit_code=0)
+            if "patch --dry-run" in cmd or "git apply --check" in cmd:
+                return ExecResult(exit_code=1, stderr="patch: **** malformed patch at line 8:")
+            if ("patch --batch" in cmd or "git apply " in cmd) and "@@ -42,3 +42,4 @@" in content:
+                return ExecResult(exit_code=0)
+            return ExecResult(exit_code=1)
+
+    ok, msg = apply_patch_in_container(
+        container=_StrictPatchContainer(),  # type: ignore[arg-type]
+        patch_diff=miscounted,
+        source_dir="/src",
+        repos=["/src"],
+    )
+    assert ok is True
+    assert "Applied via" in msg

@@ -327,7 +327,7 @@ def find_harness_for_binary(
         container,
         query="LLVMFuzzerTestOneInput",
         path=source_dir,
-        max_results=20,
+        max_results=50,
         source_root=source_dir,
     )
     matches: list[str] = []
@@ -340,6 +340,19 @@ def find_harness_for_binary(
     for stem in stems:
         for path in matches:
             if stem in posixpath.basename(path):
+                return path
+    tokens = [
+        tok
+        for tok in re.split(r"[_-]+", base.lower())
+        if len(tok) >= 3 and tok not in ("fuzzer", "fuzz", "test", "afl")
+    ]
+    for tok in tokens:
+        for path in matches:
+            if tok in posixpath.basename(path).lower():
+                return path
+    for tok in tokens:
+        for path in matches:
+            if tok in path.lower():
                 return path
     return matches[0] if matches else ""
 

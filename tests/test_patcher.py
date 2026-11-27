@@ -419,3 +419,100 @@ def test_generate_patch_final_turn_disables_tools_and_thinking(tmp_path: Path) -
     assert seen_payloads[0]["think"] is True and "tools" in seen_payloads[0]
     assert seen_payloads[1]["think"] is True and "tools" in seen_payloads[1]
     assert seen_payloads[2]["think"] is False and "tools" not in seen_payloads[2]
+
+
+def test_generate_patch_dedupes_repeated_reads_and_enforces_edit_only_penultimate_turn(
+    tmp_path: Path,
+) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+    search_exec_count = {"n": 0}
+
+    class _CountingContainer(_PatcherFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            if "command -v rg" in cmd:
+                search_exec_count["n"] += 1
+            return super().exec(command, workdir=workdir, env=env, timeout_sec=timeout_sec)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        turn = len(seen_payloads)
+        if turn in (1, 2):
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gemma4:12b-mlx",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"tc_dup_{turn}",
+                                "function": {
+                                    "name": "search_code",
+                                    "arguments": {"query": "end = buf"},
+                                },
+                            }
+                        ],
+                    },
+                    "prompt_eval_count": 100,
+                    "eval_count": 20,
+                    "eval_duration": 400_000_000,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemma4:12b-mlx",
+                "message": {
+                    "role": "assistant",
+                    "content": f"```diff\n{VALID_DIFF}```",
+                },
+                "prompt_eval_count": 120,
+                "eval_count": 25,
+                "eval_duration": 500_000_000,
+            },
+        )
+
+    asan = AsanReport(crash_type="heap-buffer-overflow", formatted_summary="overflow")
+    model = ModelSpec(
+        name="gemma4:12b-mlx",
+        arch_label="12B MLX",
+        runtime="MLX",
+        num_ctx=32768,
+        supports_native_tools=True,
+        thinking_format="gemma4",
+        think=False,
+    )
+    task = TaskSpec(
+        task_id="arvo:1065",
+        repo_name="file",
+        docker_image="n132/arvo:1065-vul",
+    )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://localhost:11434", transport=transport) as http_client:
+        ollama = OllamaClient(http_client=http_client)
+        res = generate_patch(
+            container=_CountingContainer(),  # type: ignore[arg-type]
+            ollama_client=ollama,
+            model=model,
+            task=task,
+            asan_report=asan,
+            workspace_dir=tmp_path,
+            max_turns=4,
+        )
+
+    assert res.patch_generated is True
+    assert res.turns_used == 3
+    assert search_exec_count["n"] == 1
+    assert "Duplicate search_code call skipped" in seen_payloads[2]["messages"][-2]["content"]
+    penultimate_tool_names = [t["function"]["name"] for t in seen_payloads[2]["tools"]]
+    assert penultimate_tool_names == ["edit_file"]

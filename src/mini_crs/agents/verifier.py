@@ -91,8 +91,63 @@ def _strip_patch_prefix(patch_diff: str, prefix: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+
+
+def _recount_patch_hunks(patch_diff: str) -> str:
+    """Recompute unified diff `@@ -a,b +c,d @@` hunk line counts and normalize blank context lines."""
+    lines = patch_diff.splitlines()
+    out: list[str] = []
+    idx = 0
+    meta_stop = ("diff --git ", "--- ", "+++ ", "index ", "new file mode ", "deleted file mode ")
+
+    while idx < len(lines):
+        line = lines[idx]
+        match = _HUNK_HEADER_RE.match(line)
+        if not match:
+            out.append(line)
+            idx += 1
+            continue
+
+        old_start = match.group(1)
+        new_start = match.group(3)
+        trailer = match.group(5)
+        idx += 1
+
+        body: list[str] = []
+        while idx < len(lines):
+            nxt = lines[idx]
+            if _HUNK_HEADER_RE.match(nxt) or nxt.startswith(meta_stop):
+                break
+            body.append(nxt)
+            idx += 1
+
+        while body and body[-1] == "":
+            body.pop()
+
+        normalized_body: list[str] = []
+        old_count = 0
+        new_count = 0
+        for bline in body:
+            if bline == "":
+                bline = " "
+            normalized_body.append(bline)
+            if bline.startswith(" "):
+                old_count += 1
+                new_count += 1
+            elif bline.startswith("-"):
+                old_count += 1
+            elif bline.startswith("+"):
+                new_count += 1
+
+        out.append(f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{trailer}")
+        out.extend(normalized_body)
+
+    return "\n".join(out) + "\n"
+
+
 def _patch_variants(patch_diff: str, source_dir: str, workdir: str) -> list[str]:
-    variants = [patch_diff]
+    base_variants = [patch_diff]
     rel = posixpath.relpath(workdir, source_dir)
     prefixes = [workdir.strip("/")]
     if rel not in (".", ""):
@@ -101,8 +156,14 @@ def _patch_variants(patch_diff: str, source_dir: str, workdir: str) -> list[str]
 
     for prefix in prefixes:
         stripped = _strip_patch_prefix(patch_diff, prefix)
-        if stripped not in variants:
-            variants.append(stripped)
+        if stripped not in base_variants:
+            base_variants.append(stripped)
+
+    variants = list(base_variants)
+    for item in base_variants:
+        recounted = _recount_patch_hunks(item)
+        if recounted not in variants:
+            variants.append(recounted)
     return variants
 
 
@@ -132,6 +193,7 @@ def apply_patch_in_container(
                     [
                         ("git-apply-p1", f"git apply --check -p1 {q_patch}", f"git apply -p1 {q_patch}"),
                         ("git-apply-p0", f"git apply --check -p0 {q_patch}", f"git apply -p0 {q_patch}"),
+                        ("git-apply-recount-p1", f"git apply --recount --check -p1 {q_patch}", f"git apply --recount -p1 {q_patch}"),
                     ]
                 )
             strategies.extend(
