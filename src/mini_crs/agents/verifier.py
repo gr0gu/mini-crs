@@ -265,12 +265,11 @@ def verify_patch(
             trace=trace,
         )
 
-    # Rebuild target
+    # Rebuild target in container's default WORKDIR (OSS-Fuzz/ARVO sets WORKDIR to project root)
     if log_fn is not None:
         log_fn(f"[Stage 3] Rebuilding via `{task.build_cmd}`...")
     build_res = container.exec(
         task.build_cmd,
-        workdir=effective_source,
         timeout_sec=task.build_timeout_sec,
     )
     build_combined = "\n".join(p for p in (build_res.stdout, build_res.stderr) if p.strip())
@@ -278,15 +277,18 @@ def verify_patch(
         log_fn(
             f"[Stage 3] Rebuild finished in {build_res.duration_sec:.1f}s (exit={build_res.exit_code})"
         )
+    rebuild_detail: dict[str, object] = {
+        "exit_code": build_res.exit_code,
+        "timed_out": build_res.timed_out,
+        "duration_sec": build_res.duration_sec,
+    }
+    if build_res.timed_out or build_res.exit_code != 0:
+        rebuild_detail["output_tail"] = _tail(build_combined, 1200)
     trace.append(
         TraceEvent(
             stage="verifier",
             event="rebuild",
-            detail={
-                "exit_code": build_res.exit_code,
-                "timed_out": build_res.timed_out,
-                "duration_sec": build_res.duration_sec,
-            },
+            detail=rebuild_detail,
         )
     )
     if build_res.timed_out or build_res.exit_code != 0:
@@ -354,7 +356,6 @@ def verify_patch(
         test_mode = "native_unit_tests"
         test_res = container.exec(
             task.test_cmd,
-            workdir=effective_source,
             timeout_sec=task.test_timeout_sec,
         )
     else:

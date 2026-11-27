@@ -434,7 +434,12 @@ def generate_patch(
                 call_key: tuple[str, str] | None = None
                 if tc.name in read_only_tools:
                     call_key = (tc.name, json.dumps(tc.arguments, sort_keys=True, default=str))
-                if call_key is not None and call_key in seen_read_calls:
+                if is_edit_only_turn and tc.name != "edit_file":
+                    tool_output = (
+                        f"[{tc.name} is disabled on this edit-only turn. "
+                        "Call `edit_file(path, target_text, replacement_text)` NOW or output a ```diff block.]"
+                    )
+                elif call_key is not None and call_key in seen_read_calls:
                     tool_output = (
                         f"[Duplicate {tc.name} call skipped — identical arguments were already executed "
                         "earlier in this attempt. Inspect a different range or call `edit_file` NOW to fix the bug.]"

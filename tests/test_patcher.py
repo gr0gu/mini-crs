@@ -467,6 +467,29 @@ def test_generate_patch_dedupes_repeated_reads_and_enforces_edit_only_penultimat
                     "eval_duration": 400_000_000,
                 },
             )
+        if turn == 3:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gemma4:12b-mlx",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_blocked_read",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": {"path": "/src/binutils/dwarf.c", "start_line": 1, "end_line": 10},
+                                },
+                            }
+                        ],
+                    },
+                    "prompt_eval_count": 115,
+                    "eval_count": 20,
+                    "eval_duration": 400_000_000,
+                },
+            )
         return httpx.Response(
             200,
             json={
@@ -511,8 +534,9 @@ def test_generate_patch_dedupes_repeated_reads_and_enforces_edit_only_penultimat
         )
 
     assert res.patch_generated is True
-    assert res.turns_used == 3
+    assert res.turns_used == 4
     assert search_exec_count["n"] == 1
     assert "Duplicate search_code call skipped" in seen_payloads[2]["messages"][-2]["content"]
     penultimate_tool_names = [t["function"]["name"] for t in seen_payloads[2]["tools"]]
     assert penultimate_tool_names == ["edit_file"]
+    assert "read_file is disabled on this edit-only turn" in seen_payloads[3]["messages"][-2]["content"]

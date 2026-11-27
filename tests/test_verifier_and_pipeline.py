@@ -43,6 +43,7 @@ class _VerifierFakeContainer:
         self.tests_ok = tests_ok
         self.files: dict[str, bytes] = {}
         self.commands: list[str] = []
+        self.exec_workdirs: list[tuple[str, str | None]] = []
 
     def exec(
         self,
@@ -53,6 +54,7 @@ class _VerifierFakeContainer:
     ) -> ExecResult:
         cmd = command if isinstance(command, str) else " ".join(command)
         self.commands.append(cmd)
+        self.exec_workdirs.append((cmd, workdir))
         if "-name .git" in cmd:
             return ExecResult(exit_code=0, stdout="/src/proj/.git\n")
         if "git apply --check" in cmd or "patch --dry-run" in cmd:
@@ -140,6 +142,10 @@ def test_verify_patch_failure_modes_and_success(tmp_path: Path) -> None:
     assert res_ok.poc_mitigated and res_ok.tests_passed
     assert res_ok.test_mode == "native_unit_tests"
     assert any("git -C /src/proj checkout -- ." in c for c in ctr_ok.commands)
+    build_wds = [wd for cmd, wd in ctr_ok.exec_workdirs if "arvo compile" in cmd]
+    test_wds = [wd for cmd, wd in ctr_ok.exec_workdirs if "make check" in cmd]
+    assert build_wds == [None]
+    assert test_wds == [None]
 
 
 class _EndToEndFakeContainer:
