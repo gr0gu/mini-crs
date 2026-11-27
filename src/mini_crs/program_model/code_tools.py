@@ -341,14 +341,14 @@ def edit_file_in_container(
 
     py_script = (
         "import base64, os, sys; "
-        f"p={safe_path!r}; "
-        f"tgt=base64.b64decode({t_b64!r}).decode('utf-8'); "
-        f"rep=base64.b64decode({r_b64!r}).decode('utf-8'); "
+        "p=" + repr(safe_path) + "; "
+        "tgt=base64.b64decode(" + repr(t_b64) + ").decode('utf-8'); "
+        "rep=base64.b64decode(" + repr(r_b64) + ").decode('utf-8'); "
         "os.path.isfile(p) or (print('MISSING'), sys.exit(2)); "
         "s=open(p,'r',encoding='utf-8',errors='surrogateescape').read(); "
         "c=s.count(tgt); "
         "c==0 and (print('NOT_FOUND'), sys.exit(3)); "
-        "c>1 and (print(f'MULTI:{c}'), sys.exit(4)); "
+        "c>1 and (print('MULTI:' + str(c)), sys.exit(4)); "
         "open(p,'w',encoding='utf-8',errors='surrogateescape').write(s.replace(tgt,rep,1)); "
         "print('OK')"
     )

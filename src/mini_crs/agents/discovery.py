@@ -113,8 +113,13 @@ class DiscoveryResult(BaseModel):
     error: str = ""
 
 
+_SEC_SECTION_RE = re.compile(
+    r"^\s*((?:Uninitialized value\b|freed by thread\b|previously allocated by thread\b|allocated by thread\b).*)$"
+)
+
+
 def parse_asan_report(raw_text: str) -> AsanReport:
-    """Parse ASan/UBSan/libFuzzer output into structured crash summary and frames."""
+    """Parse ASan/MSan/UBSan/libFuzzer output into structured crash summary and frames."""
     text = (raw_text or "").strip()
     if not text:
         return AsanReport()
@@ -142,45 +147,66 @@ def parse_asan_report(raw_text: str) -> AsanReport:
         summary_line = f"UndefinedBehaviorSanitizer: {ubsan_match.group(3).strip()}"
 
     frames: list[StackFrame] = []
+    primary_frames: list[StackFrame] = []
+    secondary_sections: list[tuple[str, list[StackFrame]]] = []
+    current_section: tuple[str, list[StackFrame]] | None = None
+
     for line in text.splitlines():
+        sec_match = _SEC_SECTION_RE.match(line)
+        if sec_match:
+            current_section = (sec_match.group(1).strip().rstrip(":"), [])
+            secondary_sections.append(current_section)
+            continue
+
+        frame: StackFrame | None = None
         m_in = _STACK_FRAME_IN_RE.match(line)
         if m_in:
             line_num = int(m_in.group(5)) if m_in.group(5) else None
-            frames.append(
-                StackFrame(
-                    index=int(m_in.group(1)),
-                    address=m_in.group(2),
-                    function=m_in.group(3).strip(),
-                    file_path=m_in.group(4).strip(),
-                    line=line_num,
-                )
+            frame = StackFrame(
+                index=int(m_in.group(1)),
+                address=m_in.group(2),
+                function=m_in.group(3).strip(),
+                file_path=m_in.group(4).strip(),
+                line=line_num,
             )
-            continue
-        m_mod = _STACK_FRAME_MOD_RE.match(line)
-        if m_mod:
-            func = (m_mod.group(3) or m_mod.group(4)).strip()
-            mod_loc = m_mod.group(4).strip() if m_mod.group(3) else ""
-            frames.append(
-                StackFrame(
+        else:
+            m_mod = _STACK_FRAME_MOD_RE.match(line)
+            if m_mod:
+                func = (m_mod.group(3) or m_mod.group(4)).strip()
+                mod_loc = m_mod.group(4).strip() if m_mod.group(3) else ""
+                frame = StackFrame(
                     index=int(m_mod.group(1)),
                     address=m_mod.group(2),
                     function=func,
                     file_path=mod_loc,
                 )
-            )
+
+        if frame is not None:
+            frames.append(frame)
+            if current_section is None:
+                primary_frames.append(frame)
+            else:
+                current_section[1].append(frame)
+
+    def _fmt_frame(frame: StackFrame) -> str:
+        loc = frame.file_path or "<unknown>"
+        if frame.line is not None:
+            loc = f"{loc}:{frame.line}"
+        return f"  #{frame.index} {frame.function} ({loc})"
 
     summary_parts: list[str] = []
     if crash_type:
         summary_parts.append(f"Crash Type: {crash_type}")
     if summary_line:
         summary_parts.append(f"Summary: {summary_line}")
-    if frames:
+    if primary_frames:
         summary_parts.append("Top Stack Frames:")
-        for frame in frames[:8]:
-            loc = frame.file_path or "<unknown>"
-            if frame.line is not None:
-                loc = f"{loc}:{frame.line}"
-            summary_parts.append(f"  #{frame.index} {frame.function} ({loc})")
+        for frame in primary_frames[:6]:
+            summary_parts.append(_fmt_frame(frame))
+    for heading, sec_frames in secondary_sections[:4]:
+        summary_parts.append(f"{heading}:")
+        for frame in sec_frames[:4]:
+            summary_parts.append(_fmt_frame(frame))
 
     formatted_summary = "\n".join(summary_parts).strip()
     if not formatted_summary and text:

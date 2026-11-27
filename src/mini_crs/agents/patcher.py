@@ -108,22 +108,40 @@ def _preload_stack_context(
     source_dir: str,
 ) -> str:
     root_prefix = source_dir.rstrip("/") + "/"
-    seen_files: set[str] = set()
+    seen_regions: set[tuple[str, int]] = set()
     snippets: list[str] = []
 
     top_listing = list_files(container, path=source_dir, max_files=25, source_root=source_dir)
     if top_listing and not top_listing.startswith("["):
         snippets.append(f"### Source Layout ({source_dir})\n{top_listing}")
 
-    for frame in asan_report.frames:
+    def _is_project_frame(frame: Any) -> bool:
+        fp = frame.file_path.strip()
+        return (
+            bool(fp)
+            and fp.startswith(root_prefix)
+            and not fp.startswith(f"{root_prefix}libfuzzer/")
+            and not fp.startswith(f"{root_prefix}llvm/")
+        )
+
+    # Prioritize #0 frames across primary + origin/allocation traces first, then remaining project frames.
+    project_frames = [f for f in asan_report.frames if _is_project_frame(f)]
+    ordered_frames = [
+        *[f for f in project_frames if f.index == 0],
+        *[f for f in project_frames if f.index != 0],
+        *[f for f in asan_report.frames if not _is_project_frame(f)],
+    ]
+
+    for frame in ordered_frames:
         fpath = frame.file_path.strip()
         if not fpath or not fpath.startswith(root_prefix):
             continue
-        if fpath in seen_files:
-            continue
-        seen_files.add(fpath)
-
         line_no = frame.line or 1
+        region_key = (fpath, line_no // 40)
+        if region_key in seen_regions:
+            continue
+        seen_regions.add(region_key)
+
         start = max(1, line_no - 30)
         end = line_no + 30
         content = read_file(
@@ -134,7 +152,7 @@ def _preload_stack_context(
             source_root=source_dir,
         )
         snippets.append(f"### {fpath} (around line {line_no})\n{content}")
-        if len(snippets) >= 3:
+        if len(snippets) >= 5:
             break
 
     return "\n\n".join(snippets)

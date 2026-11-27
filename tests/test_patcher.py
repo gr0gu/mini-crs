@@ -540,3 +540,41 @@ def test_generate_patch_dedupes_repeated_reads_and_enforces_edit_only_penultimat
     penultimate_tool_names = [t["function"]["name"] for t in seen_payloads[2]["tools"]]
     assert penultimate_tool_names == ["edit_file"]
     assert "read_file is disabled on this edit-only turn" in seen_payloads[3]["messages"][-2]["content"]
+
+
+def test_preload_stack_context_includes_origin_regions_same_file() -> None:
+    from mini_crs.agents.patcher import _preload_stack_context
+
+    class _PreloadContainer:
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            if "find /src" in cmd:
+                return ExecResult(exit_code=0, stdout="/src/file/src/softmagic.c\n")
+            if "awk -v s=223" in cmd:
+                return ExecResult(exit_code=0, stdout="253: use_uninit_match();")
+            if "awk -v s=1874" in cmd:
+                return ExecResult(exit_code=0, stdout="1904: store_pmatch();")
+            if "awk -v s=1676" in cmd:
+                return ExecResult(exit_code=0, stdout="1706: regmatch_t pmatch[1];")
+            return ExecResult(exit_code=0, stdout="other_line();")
+
+    report = AsanReport(
+        crash_type="use-of-uninitialized-value",
+        frames=[
+            StackFrame(index=0, function="match", file_path="/src/file/src/softmagic.c", line=253),
+            StackFrame(index=1, function="file_softmagic", file_path="/src/file/src/softmagic.c", line=108),
+            StackFrame(index=0, function="magiccheck", file_path="/src/file/src/softmagic.c", line=1904),
+            StackFrame(index=0, function="magiccheck", file_path="/src/file/src/softmagic.c", line=1706),
+        ],
+    )
+    preloaded = _preload_stack_context(_PreloadContainer(), report, "/src")  # type: ignore[arg-type]
+    assert "/src/file/src/softmagic.c (around line 253)" in preloaded
+    assert "/src/file/src/softmagic.c (around line 1904)" in preloaded
+    assert "/src/file/src/softmagic.c (around line 1706)" in preloaded
+    assert "regmatch_t pmatch[1];" in preloaded

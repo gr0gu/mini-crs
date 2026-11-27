@@ -44,6 +44,27 @@ def test_parse_asan_report_extracts_type_and_frames() -> None:
     ubsan = parse_asan_report("/src/a.c:19:5: runtime error: signed integer overflow")
     assert ubsan.crash_type == "undefined-behavior"
 
+    msan = parse_asan_report(
+        """==108==WARNING: MemorySanitizer: use-of-uninitialized-value
+    #0 0x59047d in match /src/file/src/softmagic.c:253:7
+    #1 0x58d2d3 in file_softmagic /src/file/src/softmagic.c:108:13
+    #2 0x5a809b in file_ascmagic /src/file/src/ascmagic.c:143:13
+    #3 0x41f238 in _start (/out/magic_fuzzer+0x41f238)
+
+  Uninitialized value was stored to memory at
+    #0 0x5983ba in magiccheck /src/file/src/softmagic.c:1904:23
+
+  Uninitialized value was created by an allocation of 'pmatch' in the stack frame of function 'magiccheck'
+    #0 0x5953c0 in magiccheck /src/file/src/softmagic.c:1706
+
+SUMMARY: MemorySanitizer: use-of-uninitialized-value /src/file/src/softmagic.c:253:7 in match"""
+    )
+    assert msan.crash_type == "use-of-uninitialized-value"
+    assert "Uninitialized value was stored to memory at" in msan.formatted_summary
+    assert "magiccheck (/src/file/src/softmagic.c:1904)" in msan.formatted_summary
+    assert "allocation of 'pmatch'" in msan.formatted_summary
+    assert "magiccheck (/src/file/src/softmagic.c:1706)" in msan.formatted_summary
+
 
 def test_parse_seed_specs_handles_encodings_and_malformed_items() -> None:
     raw = (

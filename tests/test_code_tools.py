@@ -106,7 +106,10 @@ def test_code_toolset_handles_unknown_and_traversal_errors() -> None:
 
 
 def test_edit_file_in_container_and_toolset_enable_edit() -> None:
+    captured_cmds: list[str] = []
+
     def handler(cmd: str, _workdir: str | None, _timeout: int) -> ExecResult:
+        captured_cmds.append(cmd)
         if "python3 -c" in cmd:
             if "MISSING" in cmd and "missing.c" in cmd:
                 return ExecResult(exit_code=2, stdout="MISSING\n")
@@ -128,6 +131,9 @@ def test_edit_file_in_container_and_toolset_enable_edit() -> None:
         replacement_text="if (data >= end) return;\nval = *data;",
     )
     assert ok.startswith("[edit_file OK:")
+    # Ensure generated python3 -c one-liner avoids Python 3.6+ f-strings (for Ubuntu 16.04 Python 3.5 containers)
+    assert "f'MULTI:" not in captured_cmds[0]
+    assert "+ str(c)" in captured_cmds[0]
     assert "target_text not found" in toolset.execute(
         "edit_file", {"path": "/src/nf.c", "target_text": "foo", "replacement_text": "bar"}
     )
