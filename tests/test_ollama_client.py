@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import httpx
 
 from mini_crs.config import ModelSpec
 from mini_crs.llm.ollama_client import (
+    GeminiClient,
     OllamaClient,
     parse_fallback_tool_calls,
     prepare_fallback_messages,
@@ -311,6 +313,143 @@ def test_check_models_and_unload_model() -> None:
         "/api/generate",
         {"model": "gemma4:12b-mlx", "prompt": "", "keep_alive": 0},
     )
+
+
+def test_gemini_api_auth_function_call_and_high_thinking() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if request.method == "GET":
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json={"models": []})
+            return httpx.Response(200, json={"name": "models/gemini-4-hydrogen"})
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemini-4-hydrogen",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning": "Inspect the source first.",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": '{"path": "/src/vuln.c"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 12},
+            },
+        )
+
+    spec = ModelSpec(
+        name="gemini-4-hydrogen",
+        arch_label="Gemini 4 Hydrogen",
+        runtime="API",
+        num_ctx=32768,
+        num_predict=512,
+        thinking_format="gemini4",
+        think=True,
+    )
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        transport=transport,
+    ) as http_client:
+        client = GeminiClient(api_key="test-key", http_client=http_client)
+        assert client.ping() == (True, "Gemini API reachable")
+        availability = client.check_models([spec])
+        response = client.chat(
+            spec,
+            [
+                {"role": "system", "content": "Use the code tools."},
+                {"role": "user", "content": "Inspect the vulnerability."},
+            ],
+            tools=SAMPLE_TOOLS,
+        )
+        client.chat(spec, [{"role": "user", "content": "Use less reasoning."}], think=False)
+
+    assert availability[0].available is True
+    assert availability[0].matched_tag == "gemini-4-hydrogen"
+    assert captured[0].headers["x-goog-api-key"] == "test-key"
+    chat_request = captured[-2]
+    assert chat_request.url.path.endswith("/openai/chat/completions")
+    assert chat_request.headers["Authorization"] == "Bearer test-key"
+    payload = json.loads(chat_request.content.decode("utf-8"))
+    assert payload["model"] == "gemini-4-hydrogen"
+    assert payload["messages"] == [
+        {"role": "system", "content": "Use the code tools."},
+        {"role": "user", "content": "Inspect the vulnerability."},
+    ]
+    assert payload["reasoning_effort"] == "high"
+    assert payload["max_tokens"] == 512
+    assert payload["tools"] == SAMPLE_TOOLS
+    assert response.tool_calls[0].name == "read_file"
+    assert response.tool_calls[0].arguments == {"path": "/src/vuln.c"}
+    assert response.thinking == "Inspect the source first."
+    assert response.total_tokens == 52
+    low_effort_payload = json.loads(captured[-1].content.decode("utf-8"))
+    assert low_effort_payload["reasoning_effort"] == "low"
+
+
+def test_gemini_api_fails_explicitly_without_key(monkeypatch: Any) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    client = GeminiClient()
+
+    ok, detail = client.ping()
+
+    assert ok is False
+    assert detail is not None
+    assert "GEMINI_API_KEY" in detail
+
+
+def test_gemini_empty_response_logs_metadata(caplog: Any) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemini-4-hydrogen",
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": ""},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 0,
+                    "total_tokens": 12,
+                },
+            },
+        )
+
+    spec = ModelSpec(
+        name="gemini-4-hydrogen",
+        arch_label="Gemini 4 Hydrogen",
+        runtime="API",
+        num_ctx=32768,
+    )
+    with httpx.Client(
+        base_url=GeminiClient.API_BASE,
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = GeminiClient(api_key="test-key", http_client=http_client)
+        caplog.set_level(logging.WARNING, logger="mini_crs.llm.ollama_client")
+        client.chat(spec, [{"role": "user", "content": "do-not-log-this-prompt"}])
+
+    assert "finish_reason='length'" in caplog.text
+    assert "message_fields=['content', 'role']" in caplog.text
+    assert "completion_tokens" in caplog.text
+    assert "do-not-log-this-prompt" not in caplog.text
 
 
 def test_runtime_auto_fallback_on_does_not_support_thinking_and_caching() -> None:

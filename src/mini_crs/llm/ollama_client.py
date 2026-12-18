@@ -1,17 +1,23 @@
-"""Ollama API client with dual tool-calling fallback, thinking-tag sanitization, and tok/s telemetry."""
+"""LLM clients with Ollama compatibility and Gemini API support."""
 
 from __future__ import annotations
 
 import copy
 import json
+import logging
+import os
 import re
+import time
 import uuid
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, Field
 
 from mini_crs.config import ModelSpec
+
+_LOGGER = logging.getLogger(__name__)
 
 _QWEN_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _QWEN_UNCLOSED_RE = re.compile(r"<think>(.*)$", re.DOTALL | re.IGNORECASE)
@@ -24,6 +30,10 @@ _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNO
 
 class OllamaError(RuntimeError):
     """Raised when an Ollama HTTP request fails unexpectedly."""
+
+
+class GeminiError(OllamaError):
+    """Raised when a Gemini API request fails."""
 
 
 class ToolCall(BaseModel):
@@ -500,3 +510,169 @@ class OllamaClient:
             return 200 <= resp.status_code < 300
         except httpx.HTTPError as exc:
             raise OllamaError(f"Failed to unload model {model_name}: {exc}") from exc
+
+
+class GeminiClient(OllamaClient):
+    """Gemini API client using Google's OpenAI-compatible chat endpoint."""
+
+    API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+    def __init__(
+        self,
+        host: str = API_BASE,
+        timeout_sec: float = 600.0,
+        http_client: httpx.Client | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        super().__init__(host=host, timeout_sec=timeout_sec, http_client=http_client)
+        self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "").strip()
+
+    def _api_headers(self, google_rest: bool = False) -> dict[str, str]:
+        if not self._api_key:
+            raise GeminiError("Set the GEMINI_API_KEY environment variable to use Gemini.")
+        if google_rest:
+            return {"x-goog-api-key": self._api_key}
+        return {"Authorization": f"Bearer {self._api_key}"}
+
+    def ping(self) -> tuple[bool, str | None]:
+        """Check Gemini API reachability and API-key validity."""
+        try:
+            response = self._client.get(
+                "/models?pageSize=1",
+                headers=self._api_headers(google_rest=True),
+            )
+        except (httpx.HTTPError, GeminiError) as exc:
+            return False, str(exc)
+        if response.status_code == 200:
+            return True, "Gemini API reachable"
+        return False, f"HTTP {response.status_code}: {response.text[:500]}"
+
+    def check_models(self, models: list[ModelSpec]) -> list[ModelAvailability]:
+        """Check that the configured Gemini model IDs are available to this key."""
+        results: list[ModelAvailability] = []
+        for model in models:
+            try:
+                response = self._client.get(
+                    f"/models/{quote(model.name, safe='')}",
+                    headers=self._api_headers(google_rest=True),
+                )
+            except httpx.HTTPError as exc:
+                raise GeminiError(f"Failed to check Gemini model {model.name}: {exc}") from exc
+            if response.status_code == 200:
+                model_name = response.json().get("name") or model.name
+                results.append(
+                    ModelAvailability(
+                        name=model.name,
+                        matched_tag=str(model_name).removeprefix("models/"),
+                        available=True,
+                    )
+                )
+            elif response.status_code == 404:
+                results.append(ModelAvailability(name=model.name, available=False))
+            else:
+                raise GeminiError(
+                    f"Gemini model check failed for {model.name}: "
+                    f"HTTP {response.status_code}: {response.text[:1000]}"
+                )
+        return results
+
+    def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        start = time.perf_counter()
+        try:
+            response = self._client.post(
+                "/openai/chat/completions",
+                json=payload,
+                headers=self._api_headers(),
+            )
+        except httpx.HTTPError as exc:
+            raise GeminiError(f"Gemini API request failed: {exc}") from exc
+        if response.status_code >= 400:
+            raise GeminiError(
+                f"Gemini API HTTP {response.status_code}: {response.text[:1000]}"
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise GeminiError("Gemini returned invalid JSON.") from exc
+        if not isinstance(data, dict):
+            raise GeminiError("Gemini returned an unexpected response.")
+        data["_mini_crs_eval_duration_ns"] = max(
+            int((time.perf_counter() - start) * 1_000_000_000), 1
+        )
+        return data
+
+    def _build_chat_payload(
+        self,
+        model: ModelSpec,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        keep_alive: str | int | None,
+        think: bool | None,
+        num_predict: int | None,
+        response_format: str | dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        del keep_alive
+        payload: dict[str, Any] = {
+            "model": model.name,
+            "messages": messages,
+            "stream": False,
+            "max_tokens": num_predict or model.num_predict,
+            "temperature": model.temperature,
+        }
+        if tools:
+            payload["tools"] = tools
+        effective_think = model.think if think is None else think
+        if effective_think is not None:
+            payload["reasoning_effort"] = "high" if effective_think else "low"
+        if response_format is not None:
+            payload["response_format"] = (
+                {"type": "json_object"} if response_format == "json" else response_format
+            )
+        return payload
+
+    def _parse_chat_response(
+        self,
+        model: ModelSpec,
+        data: dict[str, Any],
+        used_fallback_tools: bool,
+    ) -> ChatResponse:
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise GeminiError("Gemini response is missing chat completion choices.")
+        message = choices[0].get("message") or {}
+        usage = data.get("usage") or {}
+        if not isinstance(message, dict) or not isinstance(usage, dict):
+            raise GeminiError("Gemini returned an unexpected chat completion.")
+        content = message.get("content")
+        tool_calls = message.get("tool_calls")
+        if not isinstance(content, str) or not content.strip():
+            if not tool_calls:
+                _LOGGER.warning(
+                    "Gemini returned no assistant text: finish_reason=%r "
+                    "message_fields=%s content_type=%s content_length=%s usage=%s",
+                    choices[0].get("finish_reason"),
+                    sorted(message),
+                    type(content).__name__ if content is not None else "None",
+                    len(content) if isinstance(content, str) else 0,
+                    usage,
+                )
+        return super()._parse_chat_response(
+            model,
+            {
+                "model": data.get("model") or model.name,
+                "message": {
+                    "content": content or "",
+                    "thinking": message.get("reasoning") or "",
+                    "tool_calls": tool_calls,
+                },
+                "prompt_eval_count": usage.get("prompt_tokens"),
+                "eval_count": usage.get("completion_tokens"),
+                "eval_duration": data.get("_mini_crs_eval_duration_ns"),
+            },
+            used_fallback_tools,
+        )
+
+    def unload_model(self, model_name: str) -> bool:
+        """Remote Gemini models do not need local unloading."""
+        del model_name
+        return False

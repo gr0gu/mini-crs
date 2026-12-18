@@ -2,6 +2,8 @@
 
 from mini_crs.llm.ollama_client import (
     ChatResponse,
+    GeminiClient,
+    GeminiError,
     ModelAvailability,
     OllamaClient,
     OllamaError,
@@ -14,6 +16,8 @@ from mini_crs.llm.ollama_client import (
 
 __all__ = [
     "ChatResponse",
+    "GeminiClient",
+    "GeminiError",
     "ModelAvailability",
     "OllamaClient",
     "OllamaError",
