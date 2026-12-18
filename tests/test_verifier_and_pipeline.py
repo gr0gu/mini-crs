@@ -18,8 +18,21 @@ from mini_crs.cli import app
 from mini_crs.config import ModelsConfig, ModelSpec, TaskSpec
 from mini_crs.db import TelemetryDB
 from mini_crs.llm import OllamaClient
-from mini_crs.pipeline import run_benchmark, run_sweep, sanitize_task_dir
+from mini_crs.pipeline import (
+    format_duration,
+    run_benchmark,
+    run_sweep,
+    sanitize_task_dir,
+)
 from mini_crs.sandbox import ExecResult
+
+
+def test_format_duration_human_readable() -> None:
+    assert format_duration(-1) == "0.00s"
+    assert format_duration(12.345) == "12.34s"
+    assert format_duration(65) == "1m 5.0s"
+    assert format_duration(3665) == "1h 1m 5.0s"
+
 
 SAMPLE_PATCH = """--- a/src/foo.c
 +++ b/src/foo.c
