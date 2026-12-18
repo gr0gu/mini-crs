@@ -14,6 +14,7 @@ from mini_crs.program_model.code_tools import (
     read_file,
     resolve_safe_src_path,
     search_code,
+    truncate_text,
 )
 from mini_crs.sandbox import ExecResult
 
@@ -33,6 +34,11 @@ class _FakeManagedContainer:
         cmd_str = command if isinstance(command, str) else " ".join(command)
         self.commands.append(cmd_str)
         return self.handler(cmd_str, workdir, timeout_sec)
+
+
+def test_truncate_text_reports_omitted_characters() -> None:
+    assert truncate_text("  hello  ") == "hello"
+    assert truncate_text("abcdefghi", limit=5) == "abcdefghi"[:5] + "\n... [truncated 4 chars]"
 
 
 def test_resolve_safe_src_path_blocks_traversal() -> None:
