@@ -15,7 +15,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, Field
 
-from mini_crs.config import ModelSpec
+from mini_crs.config import ModelSpec, SafetySetting
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,10 +42,11 @@ class ToolCall(BaseModel):
     id: str = Field(default_factory=lambda: f"call_{uuid.uuid4().hex[:8]}")
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    extra_content: dict[str, Any] | None = None
 
 
 class ChatResponse(BaseModel):
-    """Normalized response from Ollama `/api/chat`."""
+    """Normalized response from Ollama `/api/chat` or Gemini OpenAI-compat endpoint."""
 
     model: str
     content: str
@@ -58,6 +59,7 @@ class ChatResponse(BaseModel):
     eval_duration_ns: int = 0
     tokens_per_sec: float = 0.0
     used_fallback_tools: bool = False
+    finish_reason: str = ""
 
 
 class ModelAvailability(BaseModel):
@@ -247,8 +249,140 @@ def _parse_native_tool_calls(raw_calls: list[dict[str, Any]] | None) -> list[Too
             continue
         args = _parse_arguments(fn.get("arguments", {}))
         call_id = str(item.get("id") or f"call_{uuid.uuid4().hex[:8]}")
-        parsed.append(ToolCall(id=call_id, name=name, arguments=args))
+        raw_extra = item.get("extra_content")
+        extra_content = copy.deepcopy(raw_extra) if isinstance(raw_extra, dict) else None
+        parsed.append(
+            ToolCall(id=call_id, name=name, arguments=args, extra_content=extra_content)
+        )
     return parsed
+
+
+_GEMINI_BLOCK_REASONS: frozenset[str] = frozenset(
+    {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "BLOCKED"}
+)
+
+
+def _map_gemini_finish_reason(raw_reason: str | None) -> str:
+    reason = str(raw_reason or "").strip().upper()
+    if not reason:
+        return ""
+    if reason == "STOP":
+        return "stop"
+    if reason == "MAX_TOKENS":
+        return "length"
+    if reason in _GEMINI_BLOCK_REASONS:
+        return f"content_filter: {reason}"
+    return reason.lower()
+
+
+def _extract_thought_signature(tc: dict[str, Any]) -> str | None:
+    direct = tc.get("thoughtSignature") or tc.get("thought_signature")
+    if isinstance(direct, str) and direct:
+        return direct
+    extra = tc.get("extra_content")
+    if isinstance(extra, dict):
+        google = extra.get("google")
+        if isinstance(google, dict):
+            sig = google.get("thought_signature") or google.get("thoughtSignature")
+            if isinstance(sig, str) and sig:
+                return sig
+    return None
+
+
+def _build_gemini_contents(
+    messages: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Translate chat messages into native Gemini `systemInstruction` and `contents`."""
+    system_texts: list[str] = []
+    contents: list[dict[str, Any]] = []
+
+    def _append_turn(role: str, parts: list[dict[str, Any]]) -> None:
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": list(parts)})
+
+    for msg in messages:
+        role = str(msg.get("role") or "")
+        content = msg.get("content")
+        if role == "system":
+            text = str(content or "").strip()
+            if text:
+                system_texts.append(text)
+            continue
+
+        if role == "assistant":
+            parts: list[dict[str, Any]] = []
+            if isinstance(content, str) and content:
+                parts.append({"text": content})
+            raw_calls = msg.get("tool_calls")
+            if isinstance(raw_calls, list):
+                for tc in raw_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function", tc)
+                    if not isinstance(fn, dict):
+                        continue
+                    fn_name = str(fn.get("name") or "").strip()
+                    if not fn_name:
+                        continue
+                    args = _parse_arguments(fn.get("arguments", {}))
+                    part: dict[str, Any] = {
+                        "functionCall": {"name": fn_name, "args": args}
+                    }
+                    sig = _extract_thought_signature(tc)
+                    if sig:
+                        part["thoughtSignature"] = sig
+                    parts.append(part)
+            _append_turn("model", parts or [{"text": ""}])
+            continue
+
+        if role == "tool":
+            fn_name = str(msg.get("name") or "").strip() or "tool"
+            _append_turn(
+                "user",
+                [
+                    {
+                        "functionResponse": {
+                            "name": fn_name,
+                            "response": {"result": str(content or "")},
+                        }
+                    }
+                ],
+            )
+            continue
+
+        _append_turn("user", [{"text": str(content or "")}])
+
+    system_instruction = (
+        {"parts": [{"text": "\n\n".join(system_texts)}]} if system_texts else None
+    )
+    if not contents:
+        contents.append({"role": "user", "parts": [{"text": ""}]})
+    return system_instruction, contents
+
+
+def _build_gemini_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Translate OpenAI-style function tool schemas to Gemini `functionDeclarations`."""
+    declarations: list[dict[str, Any]] = []
+    for tool in tools:
+        fn = tool.get("function", tool) if isinstance(tool, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        decl: dict[str, Any] = {"name": name}
+        desc = fn.get("description")
+        if isinstance(desc, str) and desc:
+            decl["description"] = desc
+        params = fn.get("parameters")
+        if isinstance(params, dict) and params:
+            decl["parameters"] = copy.deepcopy(params)
+        declarations.append(decl)
+    return [{"functionDeclarations": declarations}] if declarations else []
 
 
 def _normalize_tag(name: str) -> str:
@@ -498,6 +632,7 @@ class OllamaClient:
             eval_duration_ns=eval_duration_ns,
             tokens_per_sec=tokens_per_sec,
             used_fallback_tools=used_fallback_tools,
+            finish_reason=str(data.get("finish_reason") or data.get("done_reason") or ""),
         )
 
     def unload_model(self, model_name: str) -> bool:
@@ -513,7 +648,7 @@ class OllamaClient:
 
 
 class GeminiClient(OllamaClient):
-    """Gemini API client using Google's OpenAI-compatible chat endpoint."""
+    """Gemini API client using Google's native `:generateContent` REST endpoint."""
 
     API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -523,23 +658,26 @@ class GeminiClient(OllamaClient):
         timeout_sec: float = 600.0,
         http_client: httpx.Client | None = None,
         api_key: str | None = None,
+        safety_settings: list[SafetySetting | dict[str, str]] | None = None,
     ) -> None:
         super().__init__(host=host, timeout_sec=timeout_sec, http_client=http_client)
         self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "").strip()
+        self._safety_settings: list[dict[str, str]] = [
+            item.model_dump() if isinstance(item, SafetySetting) else dict(item)
+            for item in (safety_settings or [])
+        ]
 
-    def _api_headers(self, google_rest: bool = False) -> dict[str, str]:
+    def _api_headers(self) -> dict[str, str]:
         if not self._api_key:
             raise GeminiError("Set the GEMINI_API_KEY environment variable to use Gemini.")
-        if google_rest:
-            return {"x-goog-api-key": self._api_key}
-        return {"Authorization": f"Bearer {self._api_key}"}
+        return {"x-goog-api-key": self._api_key}
 
     def ping(self) -> tuple[bool, str | None]:
         """Check Gemini API reachability and API-key validity."""
         try:
             response = self._client.get(
                 "/models?pageSize=1",
-                headers=self._api_headers(google_rest=True),
+                headers=self._api_headers(),
             )
         except (httpx.HTTPError, GeminiError) as exc:
             return False, str(exc)
@@ -554,7 +692,7 @@ class GeminiClient(OllamaClient):
             try:
                 response = self._client.get(
                     f"/models/{quote(model.name, safe='')}",
-                    headers=self._api_headers(google_rest=True),
+                    headers=self._api_headers(),
                 )
             except httpx.HTTPError as exc:
                 raise GeminiError(f"Failed to check Gemini model {model.name}: {exc}") from exc
@@ -577,11 +715,15 @@ class GeminiClient(OllamaClient):
         return results
 
     def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        request_body = dict(payload)
+        model_name = str(request_body.pop("_mini_crs_model", "")).strip()
+        if not model_name:
+            raise GeminiError("Missing Gemini model name for :generateContent request.")
         start = time.perf_counter()
         try:
             response = self._client.post(
-                "/openai/chat/completions",
-                json=payload,
+                f"/models/{quote(model_name, safe='')}:generateContent",
+                json=request_body,
                 headers=self._api_headers(),
             )
         except httpx.HTTPError as exc:
@@ -612,22 +754,42 @@ class GeminiClient(OllamaClient):
         response_format: str | dict[str, Any] | None,
     ) -> dict[str, Any]:
         del keep_alive
-        payload: dict[str, Any] = {
-            "model": model.name,
-            "messages": messages,
-            "stream": False,
-            "max_tokens": num_predict or model.num_predict,
+        system_instruction, contents = _build_gemini_contents(messages)
+        generation_config: dict[str, Any] = {
+            "maxOutputTokens": num_predict or model.num_predict,
             "temperature": model.temperature,
         }
-        if tools:
-            payload["tools"] = tools
         effective_think = model.think if think is None else think
         if effective_think is not None:
-            payload["reasoning_effort"] = "high" if effective_think else "low"
-        if response_format is not None:
-            payload["response_format"] = (
-                {"type": "json_object"} if response_format == "json" else response_format
-            )
+            generation_config["thinkingConfig"] = {
+                "thinkingLevel": "HIGH" if effective_think else "LOW",
+                "includeThoughts": True,
+            }
+        if response_format == "json" or (
+            isinstance(response_format, dict)
+            and response_format.get("type") == "json_object"
+        ):
+            generation_config["responseMimeType"] = "application/json"
+
+        payload: dict[str, Any] = {
+            "_mini_crs_model": model.name,
+            "contents": contents,
+            "generationConfig": generation_config,
+        }
+        if system_instruction is not None:
+            payload["systemInstruction"] = system_instruction
+        if tools:
+            gemini_tools = _build_gemini_tools(tools)
+            if gemini_tools:
+                payload["tools"] = gemini_tools
+
+        effective_safety = (
+            [s.model_dump() for s in model.safety_settings]
+            if model.safety_settings is not None
+            else self._safety_settings
+        )
+        if effective_safety:
+            payload["safetySettings"] = effective_safety
         return payload
 
     def _parse_chat_response(
@@ -636,37 +798,117 @@ class GeminiClient(OllamaClient):
         data: dict[str, Any],
         used_fallback_tools: bool,
     ) -> ChatResponse:
-        choices = data.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise GeminiError("Gemini response is missing chat completion choices.")
-        message = choices[0].get("message") or {}
-        usage = data.get("usage") or {}
-        if not isinstance(message, dict) or not isinstance(usage, dict):
-            raise GeminiError("Gemini returned an unexpected chat completion.")
-        content = message.get("content")
-        tool_calls = message.get("tool_calls")
-        if not isinstance(content, str) or not content.strip():
-            if not tool_calls:
+        usage = data.get("usageMetadata") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        prompt_tokens = int(usage.get("promptTokenCount") or 0)
+        completion_tokens = int(usage.get("candidatesTokenCount") or 0) + int(
+            usage.get("thoughtsTokenCount") or 0
+        )
+
+        candidates = data.get("candidates")
+        prompt_feedback = data.get("promptFeedback") or {}
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            block_reason = (
+                str(prompt_feedback.get("blockReason") or "").strip().upper()
+                if isinstance(prompt_feedback, dict)
+                else ""
+            )
+            if block_reason:
+                finish_reason = f"content_filter: {block_reason}"
                 _LOGGER.warning(
-                    "Gemini returned no assistant text: finish_reason=%r "
-                    "message_fields=%s content_type=%s content_length=%s usage=%s",
-                    choices[0].get("finish_reason"),
-                    sorted(message),
-                    type(content).__name__ if content is not None else "None",
-                    len(content) if isinstance(content, str) else 0,
+                    "Gemini prompt blocked by safety/content filter: finish_reason=%r usage=%s",
+                    finish_reason,
                     usage,
                 )
+                return super()._parse_chat_response(
+                    model,
+                    {
+                        "model": data.get("modelVersion") or model.name,
+                        "finish_reason": finish_reason,
+                        "message": {"content": "", "thinking": "", "tool_calls": None},
+                        "prompt_eval_count": prompt_tokens,
+                        "eval_count": completion_tokens,
+                        "eval_duration": data.get("_mini_crs_eval_duration_ns"),
+                    },
+                    used_fallback_tools,
+                )
+            raise GeminiError("Gemini response is missing candidates.")
+
+        candidate = candidates[0]
+        finish_reason = _map_gemini_finish_reason(candidate.get("finishReason"))
+        finish_message = str(candidate.get("finishMessage") or "").strip()
+        content_obj = candidate.get("content") or {}
+        parts = content_obj.get("parts") if isinstance(content_obj, dict) else []
+        if not isinstance(parts, list):
+            parts = []
+
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        part_keys: set[str] = set()
+
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            part_keys.update(part.keys())
+            raw_text = part.get("text")
+            if isinstance(raw_text, str):
+                if part.get("thought") is True:
+                    thinking_parts.append(raw_text)
+                else:
+                    text_parts.append(raw_text)
+            fn_call = part.get("functionCall")
+            if isinstance(fn_call, dict):
+                fn_name = str(fn_call.get("name") or "").strip()
+                if fn_name:
+                    call_entry: dict[str, Any] = {
+                        "id": str(fn_call.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": fn_call.get("args") or {},
+                        },
+                    }
+                    sig = part.get("thoughtSignature") or part.get("thought_signature")
+                    if isinstance(sig, str) and sig:
+                        call_entry["extra_content"] = {
+                            "google": {"thought_signature": sig}
+                        }
+                    tool_calls.append(call_entry)
+
+        content_text = "".join(text_parts)
+        thinking_text = "\n".join(thinking_parts)
+        if not content_text.strip() and not tool_calls:
+            extra_hint = ""
+            if finish_reason == "length":
+                extra_hint = " (reasoning tokens may have exhausted maxOutputTokens/num_predict)"
+            elif finish_reason.startswith("content_filter"):
+                extra_hint = " (response blocked by safety/content filter)"
+            msg_note = f" finish_message={finish_message!r}" if finish_message else ""
+            _LOGGER.warning(
+                "Gemini returned no assistant text%s: finish_reason=%r%s "
+                "part_fields=%s content_length=%s usage=%s",
+                extra_hint,
+                finish_reason or None,
+                msg_note,
+                sorted(part_keys),
+                len(content_text),
+                usage,
+            )
+
         return super()._parse_chat_response(
             model,
             {
-                "model": data.get("model") or model.name,
+                "model": data.get("modelVersion") or model.name,
+                "finish_reason": finish_reason,
                 "message": {
-                    "content": content or "",
-                    "thinking": message.get("reasoning") or "",
-                    "tool_calls": tool_calls,
+                    "content": content_text,
+                    "thinking": thinking_text,
+                    "tool_calls": tool_calls or None,
                 },
-                "prompt_eval_count": usage.get("prompt_tokens"),
-                "eval_count": usage.get("completion_tokens"),
+                "prompt_eval_count": prompt_tokens,
+                "eval_count": completion_tokens,
                 "eval_duration": data.get("_mini_crs_eval_duration_ns"),
             },
             used_fallback_tools,

@@ -96,7 +96,7 @@ export function TaskPipelineTable({ tasks, onInspect }: TaskPipelineTableProps) 
             </code>{" "}
             or{" "}
             <code className="font-mono text-zinc-900 dark:text-zinc-100">
-              uv run mini-crs run --model gemma4:12b-mlx
+              uv run mini-crs run --model gemini-4-helium --task arvo:47101
             </code>{" "}
             to populate results.
           </div>

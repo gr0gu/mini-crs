@@ -1,6 +1,7 @@
 export interface ConfiguredModel {
   name: string;
   enabled: boolean;
+  provider?: string;
   arch_label: string;
   runtime: string;
   num_ctx: number;
@@ -55,6 +56,10 @@ export interface DashboardPayload {
   ollamaHost: string;
   ollamaConnected: boolean;
   ollamaVersion: string | null;
+  apiBase: string;
+  geminiConfigured: boolean;
+  geminiConnected: boolean;
+  activeProviders: string[];
   dbPath: string;
   dbExists: boolean;
   configuredModels: ConfiguredModel[];

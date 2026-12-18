@@ -15,22 +15,47 @@ runner = CliRunner()
 
 def test_models_yaml_active_and_staged_matrix() -> None:
     cfg = load_models_config()
+    assert cfg.ollama_host == "http://localhost:11434"
     assert cfg.api_base == "https://generativelanguage.googleapis.com/v1beta"
-    assert [model.name for model in cfg.models] == ["gemini-4-hydrogen"]
-    assert [model.name for model in cfg.active_models] == ["gemini-4-hydrogen"]
-    model = cfg.get_model("gemini-4-hydrogen")
-    assert model.enabled is True
-    assert model.runtime == "API"
-    assert model.think is True
-    assert model.num_predict == 4096
+    assert [model.name for model in cfg.models] == [
+        "gemini-4-helium",
+        "gemma4:12b-mlx",
+        "xploiter/the-xploiter:latest",
+        "gemma4:26b-mlx",
+        "qwen3:30b",
+    ]
+    assert [model.name for model in cfg.active_models] == [
+        "gemini-4-helium",
+        "gemma4:12b-mlx",
+        "xploiter/the-xploiter:latest",
+    ]
+    gemini = cfg.get_model("gemini-4-helium")
+    assert gemini.enabled is True
+    assert gemini.provider == "gemini"
+    assert gemini.runtime == "API"
+    assert gemini.think is True
+    assert gemini.num_predict == 16384
+    assert len(cfg.gemini_safety_settings) == 4
+    assert any(
+        s.category == "HARM_CATEGORY_DANGEROUS_CONTENT" for s in cfg.gemini_safety_settings
+    )
+
+    gemma4 = cfg.get_model("gemma4:12b-mlx")
+    assert gemma4.enabled is True
+    assert gemma4.provider == "ollama"
+    assert gemma4.think is False
 
 
 def test_stage_model_routing_defaults_and_overrides() -> None:
     cfg = load_models_config()
-    primary = cfg.get_model("gemini-4-hydrogen")
+    primary = cfg.get_model("gemini-4-helium")
     alternate = primary.model_copy(update={"name": "gemini-4-argon", "enabled": False})
     cfg = cfg.model_copy(update={"models": [*cfg.models, alternate]})
-    assert cfg.resolve_stage_model("discovery", primary.name).name == primary.name
+    assert cfg.resolve_stage_model("discovery", primary.name).name == "gemma4:12b-mlx"
+    assert cfg.resolve_stage_model("patcher", primary.name).name == "gemini-4-helium"
+
+    no_overrides = cfg.model_copy(update={"stage_models": StageModelsConfig()})
+    assert no_overrides.resolve_stage_model("discovery", primary.name).name == primary.name
 
     with_overrides = cfg.model_copy(
         update={
@@ -67,11 +92,11 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
     res_models = runner.invoke(app, ["list-models"])
     assert res_models.exit_code == 0
     assert "Active" in res_models.stdout
-    assert "gemini-4-hydrogen" in res_models.stdout
+    assert "gemini-4-helium" in res_models.stdout
 
     res_active = runner.invoke(app, ["list-models", "--active-only"])
     assert res_active.exit_code == 0
-    assert "gemini-4-hydrogen" in res_active.stdout
+    assert "gemini-4-helium" in res_active.stdout
 
     res_tasks = runner.invoke(app, ["list-tasks"])
     assert res_tasks.exit_code == 0
@@ -83,7 +108,10 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
 
     res_check = runner.invoke(
         app,
-        ["check", "--db-path", str(db_file), "--skip-gemini", "--skip-docker"],
+        ["check", "--db-path", str(db_file), "--skip-ollama", "--skip-gemini", "--skip-docker"],
     )
     assert res_check.exit_code == 0
     assert "SQLite telemetry DB ready" in res_check.stdout
+
+    res_bad_provider = runner.invoke(app, ["check", "--provider", "unknown"])
+    assert res_bad_provider.exit_code != 0
