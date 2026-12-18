@@ -19,7 +19,7 @@ def _normalize_model_tag(name: str) -> str:
 
 
 class ModelSpec(BaseModel):
-    """Configuration for a single benchmarked Ollama model."""
+    """Configuration for a single benchmarked LLM model."""
 
     name: str
     enabled: bool = True
@@ -45,7 +45,7 @@ class StageModelsConfig(BaseModel):
 class ModelsConfig(BaseModel):
     """Top-level configuration loaded from config/models.yaml."""
 
-    ollama_host: str = "http://localhost:11434"
+    api_base: str = "https://generativelanguage.googleapis.com/v1beta"
     default_timeout_sec: int = Field(default=120, gt=0)
     stage_models: StageModelsConfig = Field(default_factory=StageModelsConfig)
     models: list[ModelSpec] = Field(default_factory=list)
@@ -128,16 +128,12 @@ def find_repo_root(start: Path | None = None) -> Path:
     return origin
 
 
-def resolve_ollama_host(models_config: ModelsConfig, override: str | None = None) -> str:
-    """Resolve the Ollama host URL using CLI override > OLLAMA_HOST > config."""
+def resolve_api_base(models_config: ModelsConfig, override: str | None = None) -> str:
+    """Resolve the Gemini API base using CLI override > GEMINI_API_BASE > config."""
     if override:
         return override.strip().rstrip("/")
-    env_host = os.environ.get("OLLAMA_HOST", "").strip()
-    if env_host:
-        if not env_host.startswith(("http://", "https://")):
-            return f"http://{env_host}".rstrip("/")
-        return env_host.rstrip("/")
-    return models_config.ollama_host.strip().rstrip("/")
+    env_base = os.environ.get("GEMINI_API_BASE", "").strip()
+    return (env_base or models_config.api_base).rstrip("/")
 
 
 def resolve_db_path(override: Path | None = None) -> Path:

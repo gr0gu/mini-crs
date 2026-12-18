@@ -1,58 +1,21 @@
-ollama_host: "http://localhost:11434"
-default_timeout_sec: 180
+api_base: "https://generativelanguage.googleapis.com/v1beta"
+default_timeout_sec: 600
 
 # Optional per-stage model overrides (null = use the active run's model).
-# Example later: discovery: "gemma4:12b-mlx", patcher: "qwen3:30b"
 stage_models:
   discovery: null
   patcher: null
   verifier: null
 
 models:
-  - name: "gemma4:12b-mlx"
+  - name: "gemini-4-hydrogen"
     enabled: true
-    arch_label: "12B MLX"
-    runtime: "MLX"
+    arch_label: "Gemini 4 Hydrogen"
+    runtime: "API"
     num_ctx: 32768
     num_predict: 4096
     supports_native_tools: true
-    thinking_format: "gemma4"
-    think: false
-    temperature: 0.2
-    notes: "Apple MLX native | 256K ctx | Fast baseline (--think enables Stage 2 reasoning)"
-
-  - name: "xploiter/the-xploiter:latest"
-    enabled: true
-    arch_label: "9.2GB Security"
-    runtime: "GGUF"
-    num_ctx: 16384
-    num_predict: 2048
-    supports_native_tools: false
-    thinking_format: "none"
-    temperature: 0.2
-    notes: "Llama Q5_K_M | 16K ctx | Security-tuned specialist"
-
-  # Staged models for later pulls / multi-stage sweeps
-  - name: "gemma4:26b-mlx"
-    enabled: false
-    arch_label: "26B-A4B MLX"
-    runtime: "MLX"
-    num_ctx: 32768
-    num_predict: 4096
-    supports_native_tools: true
-    thinking_format: "gemma4"
+    thinking_format: "gemini4"
     think: true
     temperature: 0.2
-    notes: "Apple MLX MoE (A4B) | 256K ctx | High-efficiency MLX reasoning"
-
-  - name: "qwen3:30b"
-    enabled: false
-    arch_label: "30B-A3B MoE"
-    runtime: "GGUF"
-    num_ctx: 32768
-    num_predict: 4096
-    supports_native_tools: true
-    thinking_format: "qwen3"
-    think: true
-    temperature: 0.2
-    notes: "Qwen3 MoE (30.5B) | 32K+ ctx | High-capacity MoE reasoning"
+    notes: "Gemini API with high thinking; requires GEMINI_API_KEY."

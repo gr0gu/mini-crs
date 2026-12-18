@@ -357,8 +357,8 @@ def run_benchmark(
     ok, ping_info = ollama_client.ping()
     if not ok:
         raise OllamaError(
-            f"Ollama unreachable at {ollama_client.host}: {ping_info}. "
-            "Start Ollama before running mini-crs."
+            f"LLM API unavailable at {ollama_client.host}: {ping_info}. "
+            "Check the API key and configured model before running mini-crs."
         )
     resolved_workspaces = (workspaces_dir or (find_repo_root() / "workspaces")).resolve()
     resolved_workspaces.mkdir(parents=True, exist_ok=True)
@@ -451,8 +451,8 @@ def run_sweep(
     ok, ping_info = ollama_client.ping()
     if not ok:
         raise OllamaError(
-            f"Ollama unreachable at {ollama_client.host}: {ping_info}. "
-            "Start Ollama before running mini-crs sweep."
+            f"LLM API unavailable at {ollama_client.host}: {ping_info}. "
+            "Check the API key and configured model before running mini-crs sweep."
         )
 
     if model_names:
@@ -472,13 +472,13 @@ def run_sweep(
             avail_set = {item.name for item in availability if item.available}
             target_specs = [spec for spec in target_specs if spec.name in avail_set]
             if log_fn is not None:
-                log_fn(f"[Sweep] Skipping missing Ollama model(s): {', '.join(missing)}")
+                log_fn(f"[Sweep] Skipping unavailable model(s): {', '.join(missing)}")
             if not target_specs:
                 raise OllamaError(f"All requested sweep models are missing in Ollama: {', '.join(missing)}")
         else:
             raise OllamaError(
-                f"Missing Ollama model(s): {', '.join(missing)}. "
-                "Pull them first or pass --skip-missing-models."
+                f"Unavailable API model(s): {', '.join(missing)}. "
+                "Check the model IDs and API-key permissions, or pass --skip-missing-models."
             )
 
     resolved_workspaces = (workspaces_dir or (find_repo_root() / "workspaces")).resolve()

@@ -340,7 +340,7 @@ def test_cli_run_executes_pipeline(tmp_path: Path, monkeypatch: Any) -> None:
             self._inner.close()
 
     monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
-    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllama)
+    monkeypatch.setattr("mini_crs.cli.GeminiClient", _MockOllama)
 
     db_path = tmp_path / "cli.db"
     res = runner.invoke(
@@ -348,7 +348,7 @@ def test_cli_run_executes_pipeline(tmp_path: Path, monkeypatch: Any) -> None:
         [
             "run",
             "--model",
-            "gemma4:12b-mlx",
+            "gemini-4-hydrogen",
             "--task",
             "arvo:47101",
             "--db-path",
@@ -408,6 +408,7 @@ def test_run_sweep_unloads_models_and_prunes_containers(tmp_path: Path, monkeypa
                 200,
                 json={
                     "models": [
+                        {"name": "gemini-4-hydrogen"},
                         {"name": "gemma4:12b-mlx"},
                         {"name": "xploiter/the-xploiter:latest"},
                     ]
@@ -471,7 +472,7 @@ def test_run_sweep_unloads_models_and_prunes_containers(tmp_path: Path, monkeypa
             self._inner.close()
 
     monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
-    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllamaSweep)
+    monkeypatch.setattr("mini_crs.cli.GeminiClient", _MockOllamaSweep)
 
     cli_res = runner.invoke(
         app,
@@ -499,6 +500,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
                 200,
                 json={
                     "models": [
+                        {"name": "gemini-4-hydrogen"},
                         {"name": "gemma4:12b-mlx"},
                         {"name": "xploiter/the-xploiter:latest"},
                     ]
@@ -539,7 +541,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
             self._inner.close()
 
     monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
-    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllama)
+    monkeypatch.setattr("mini_crs.cli.GeminiClient", _MockOllama)
 
     runner = CliRunner()
     res_no_think = runner.invoke(
@@ -547,7 +549,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         [
             "run",
             "--model",
-            "gemma4:12b-mlx",
+            "gemini-4-hydrogen",
             "--task",
             "arvo:47101",
             "--no-think",
@@ -559,7 +561,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         ],
     )
     assert res_no_think.exit_code == 0, res_no_think.output
-    assert chat_bodies[0]["model"] == "gemma4:12b-mlx"
+    assert chat_bodies[0]["model"] == "gemini-4-hydrogen"
     assert chat_bodies[0]["think"] is False
 
     chat_bodies.clear()
@@ -568,7 +570,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         [
             "run",
             "--model",
-            "gemma4:12b-mlx",
+            "gemini-4-hydrogen",
             "--task",
             "arvo:47101",
             "--think",
@@ -580,7 +582,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         ],
     )
     assert res_think_run.exit_code == 0, res_think_run.output
-    assert chat_bodies[0]["model"] == "gemma4:12b-mlx"
+    assert chat_bodies[0]["model"] == "gemini-4-hydrogen"
     assert chat_bodies[0]["think"] is True
 
     chat_bodies.clear()
@@ -599,10 +601,8 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         ],
     )
     assert res_sweep_think.exit_code == 0, res_sweep_think.output
-    gemma_calls = [b for b in chat_bodies if b["model"] == "gemma4:12b-mlx"]
-    xploiter_calls = [b for b in chat_bodies if b["model"] == "xploiter/the-xploiter:latest"]
-    assert gemma_calls and gemma_calls[0]["think"] is True
-    assert xploiter_calls and "think" not in xploiter_calls[0]
+    gemini_calls = [b for b in chat_bodies if b["model"] == "gemini-4-hydrogen"]
+    assert gemini_calls and gemini_calls[0]["think"] is True
 
 
 def test_recount_patch_hunks_repairs_malformed_counts_in_apply() -> None:

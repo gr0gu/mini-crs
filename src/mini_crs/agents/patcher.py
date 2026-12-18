@@ -387,7 +387,7 @@ def generate_patch(
                 think=turn_think,
             )
         except OllamaError as exc:
-            last_error = f"Ollama chat failed on turn {turn}: {exc}"
+            last_error = f"Model API chat failed on turn {turn}: {exc}"
             if log_fn is not None:
                 log_fn(f"[Stage 2] {last_error}")
             trace.append(

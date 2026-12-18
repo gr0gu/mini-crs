@@ -15,71 +15,43 @@ runner = CliRunner()
 
 def test_models_yaml_active_and_staged_matrix() -> None:
     cfg = load_models_config()
-    assert cfg.ollama_host == "http://localhost:11434"
-    assert [m.name for m in cfg.models] == [
-        "gemma4:12b-mlx",
-        "xploiter/the-xploiter:latest",
-        "gemma4:26b-mlx",
-        "qwen3:30b",
-    ]
-    assert [m.name for m in cfg.active_models] == [
-        "gemma4:12b-mlx",
-        "xploiter/the-xploiter:latest",
-    ]
-
-    gemma4 = cfg.get_model("gemma4:12b-mlx")
-    assert gemma4.enabled is True
-    assert gemma4.think is False
-    assert gemma4.num_predict == 4096
-
-    xploiter = cfg.get_model("xploiter/the-xploiter:latest")
-    assert xploiter.enabled is True
-    assert xploiter.num_ctx == 16384
-    assert xploiter.supports_native_tools is False
-    assert xploiter.thinking_format == "none"
-    assert xploiter.think is None
-    assert xploiter.runtime == "GGUF"
-    # `:latest` normalization resolves both bare and tagged names
-    assert cfg.get_model("xploiter/the-xploiter").name == "xploiter/the-xploiter:latest"
-
-    for name in ("gemma4:26b-mlx", "qwen3:30b"):
-        staged = cfg.get_model(name)
-        assert staged.enabled is False
-        assert staged.num_ctx == 32768
-        assert staged.num_predict == 4096
-        assert staged.think is True
-        assert staged.supports_native_tools is True
+    assert cfg.api_base == "https://generativelanguage.googleapis.com/v1beta"
+    assert [model.name for model in cfg.models] == ["gemini-4-hydrogen"]
+    assert [model.name for model in cfg.active_models] == ["gemini-4-hydrogen"]
+    model = cfg.get_model("gemini-4-hydrogen")
+    assert model.enabled is True
+    assert model.runtime == "API"
+    assert model.think is True
+    assert model.num_predict == 4096
 
 
 def test_stage_model_routing_defaults_and_overrides() -> None:
     cfg = load_models_config()
-    assert cfg.resolve_stage_model("discovery", "gemma4:12b-mlx").name == "gemma4:12b-mlx"
-    assert cfg.resolve_stage_model("patcher", "xploiter/the-xploiter").name == (
-        "xploiter/the-xploiter:latest"
-    )
+    primary = cfg.get_model("gemini-4-hydrogen")
+    alternate = primary.model_copy(update={"name": "gemini-4-argon", "enabled": False})
+    cfg = cfg.model_copy(update={"models": [*cfg.models, alternate]})
+    assert cfg.resolve_stage_model("discovery", primary.name).name == primary.name
 
     with_overrides = cfg.model_copy(
         update={
             "stage_models": StageModelsConfig(
-                discovery="gemma4:12b-mlx",
-                patcher="qwen3:30b",
+                discovery=primary.name,
+                patcher=alternate.name,
                 verifier=None,
             )
         }
     )
-    assert with_overrides.resolve_stage_model("patcher", "gemma4:12b-mlx").name == "qwen3:30b"
+    assert with_overrides.resolve_stage_model("patcher", primary.name).name == alternate.name
     assert (
         with_overrides.resolve_stage_model(
-            "patcher", "gemma4:12b-mlx", respect_stage_overrides=False
+            "patcher", primary.name, respect_stage_overrides=False
         ).name
-        == "gemma4:12b-mlx"
+        == primary.name
     )
-    assert with_overrides.resolve_stage_model("verifier", "gemma4:12b-mlx").name == (
-        "gemma4:12b-mlx"
-    )
+    assert with_overrides.resolve_stage_model("verifier", primary.name).name == primary.name
 
     with pytest.raises(ValueError, match="Invalid CRS stage"):
-        cfg.resolve_stage_model("unknown", "gemma4:12b-mlx")
+        cfg.resolve_stage_model("unknown", primary.name)
 
 
 def test_tasks_pilot_yaml_has_5_tasks() -> None:
@@ -95,15 +67,11 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
     res_models = runner.invoke(app, ["list-models"])
     assert res_models.exit_code == 0
     assert "Active" in res_models.stdout
-    assert "gemma4:12b-mlx" in res_models.stdout
-    assert "gemma4:off" in res_models.stdout
-    assert "xploiter/the-xploiter:latest" in res_models.stdout
-    assert "gemma4:26b-mlx" in res_models.stdout
+    assert "gemini-4-hydrogen" in res_models.stdout
 
     res_active = runner.invoke(app, ["list-models", "--active-only"])
     assert res_active.exit_code == 0
-    assert "gemma4:12b-mlx" in res_active.stdout
-    assert "gemma4:26b-mlx" not in res_active.stdout
+    assert "gemini-4-hydrogen" in res_active.stdout
 
     res_tasks = runner.invoke(app, ["list-tasks"])
     assert res_tasks.exit_code == 0
@@ -115,7 +83,7 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
 
     res_check = runner.invoke(
         app,
-        ["check", "--db-path", str(db_file), "--skip-ollama", "--skip-docker"],
+        ["check", "--db-path", str(db_file), "--skip-gemini", "--skip-docker"],
     )
     assert res_check.exit_code == 0
     assert "SQLite telemetry DB ready" in res_check.stdout
