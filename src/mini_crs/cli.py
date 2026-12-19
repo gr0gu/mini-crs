@@ -108,10 +108,16 @@ def list_models(
     active_only: bool = typer.Option(
         False, "--active-only", help="Show only enabled models"
     ),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Show models from one provider: ollama or gemini"
+    ),
 ) -> None:
     """List the configured Ollama/Gemini models, active flags, and per-stage overrides."""
     cfg = load_models_config(models_config)
     specs = cfg.active_models if active_only else cfg.models
+    selected_provider = _validate_provider_flag(provider)
+    if selected_provider:
+        specs = [spec for spec in specs if spec.provider == selected_provider]
     table = Table(
         title=f"Configured Models (ollama: {cfg.ollama_host} | gemini: {cfg.api_base})"
     )

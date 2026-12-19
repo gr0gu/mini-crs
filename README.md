@@ -31,9 +31,13 @@ List configured models and tasks, then check Gemini, Docker, and a smoke-test ta
 
 ```powershell
 uv run mini-crs list-models
+uv run mini-crs list-models --provider gemini
 uv run mini-crs list-tasks
 uv run mini-crs check --smoke-task arvo:47101 --pull
 ```
+
+`list-models --provider` accepts `ollama` or `gemini`; without it, all configured
+providers are shown.
 
 ## Run a benchmark
 
