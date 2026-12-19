@@ -12,6 +12,7 @@ from mini_crs.config import ModelSpec
 from mini_crs.llm.ollama_client import (
     GeminiClient,
     OllamaClient,
+    mask_secret,
     parse_fallback_tool_calls,
     prepare_fallback_messages,
     strip_thinking_tags,
@@ -59,6 +60,13 @@ def _xploiter_spec() -> ModelSpec:
         thinking_format="none",
         temperature=0.2,
     )
+
+
+def test_mask_secret_preserves_only_suffix() -> None:
+    assert mask_secret("") == ""
+    assert mask_secret("abcd") == "****"
+    assert mask_secret("my-api-key", visible_chars=4) == "******-key"
+    assert mask_secret("secret", visible_chars=0) == "******"
 
 
 def test_strip_thinking_tags_qwen_gemma_and_native() -> None:
