@@ -117,6 +117,11 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
     assert "gemini-4-helium" in res_gemini.stdout
     assert "gemma4:12b-mlx" not in res_gemini.stdout
 
+    res_model_search = runner.invoke(app, ["list-models", "--search", "GEMINI"])
+    assert res_model_search.exit_code == 0
+    assert "gemini-4-helium" in res_model_search.stdout
+    assert "gemma4:12b-mlx" not in res_model_search.stdout
+
     res_tasks = runner.invoke(app, ["list-tasks"])
     assert res_tasks.exit_code == 0
     assert "arvo:47101" in res_tasks.stdout

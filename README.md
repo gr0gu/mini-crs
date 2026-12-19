@@ -36,8 +36,8 @@ uv run mini-crs list-tasks
 uv run mini-crs check --smoke-task arvo:47101 --pull
 ```
 
-`list-models --provider` accepts `ollama` or `gemini`; without it, all configured
-providers are shown.
+`list-models --provider` accepts `ollama` or `gemini`; `--search` matches model
+names case-insensitively. Without either filter, all configured models are shown.
 
 ## Run a benchmark
 
