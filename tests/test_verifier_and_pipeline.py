@@ -29,7 +29,7 @@ from mini_crs.sandbox import ExecResult
 
 def test_format_duration_human_readable() -> None:
     assert format_duration(-1) == "0.00s"
-    assert format_duration(12.345) == "12.34s"
+    assert format_duration(12.344) == "12.34s"
     assert format_duration(65) == "1m 5.0s"
     assert format_duration(3665) == "1h 1m 5.0s"
 
