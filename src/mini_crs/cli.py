@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -12,22 +13,80 @@ from rich.markup import escape
 from rich.table import Table
 
 from mini_crs.config import (
+    ModelSpec,
+    SafetySetting,
     load_models_config,
     load_tasks_config,
+    resolve_api_base,
     resolve_db_path,
     resolve_ollama_host,
 )
 from mini_crs.db import TelemetryDB
-from mini_crs.llm import OllamaClient, OllamaError
-from mini_crs.pipeline import run_benchmark, run_sweep
+from mini_crs.llm import GeminiClient, OllamaClient, OllamaError
+from mini_crs.pipeline import format_duration, run_benchmark, run_sweep
 from mini_crs.sandbox import DockerRunner, DockerSandboxError
 
 app = typer.Typer(
     name="mini-crs",
-    help="Mini-CRS: Local CyberGym-E2E benchmark orchestrator",
+    help="Mini-CRS: CyberGym-E2E benchmark orchestrator (Ollama & Gemini API)",
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _create_llm_client(
+    provider: str,
+    *,
+    ollama_host: str,
+    api_base: str,
+    timeout_sec: int,
+    gemini_safety_settings: list[SafetySetting] | None = None,
+) -> OllamaClient:
+    if provider == "gemini":
+        return GeminiClient(
+            host=api_base,
+            timeout_sec=timeout_sec,
+            safety_settings=gemini_safety_settings,
+        )
+    if provider == "ollama":
+        return OllamaClient(host=ollama_host, timeout_sec=timeout_sec)
+    raise ValueError(f"Unsupported LLM provider: {provider!r} (expected 'ollama' or 'gemini').")
+
+
+def _open_provider_clients(
+    stack: ExitStack,
+    providers: list[str],
+    *,
+    ollama_host: str,
+    api_base: str,
+    timeout_sec: int,
+    gemini_safety_settings: list[SafetySetting] | None = None,
+) -> dict[str, OllamaClient]:
+    clients: dict[str, OllamaClient] = {}
+    for provider in providers:
+        if provider not in clients:
+            clients[provider] = stack.enter_context(
+                _create_llm_client(
+                    provider,
+                    ollama_host=ollama_host,
+                    api_base=api_base,
+                    timeout_sec=timeout_sec,
+                    gemini_safety_settings=gemini_safety_settings,
+                )
+            )
+    return clients
+
+
+def _validate_provider_flag(provider: Optional[str]) -> Optional[str]:
+    if provider is None:
+        return None
+    norm = provider.strip().lower()
+    if norm not in ("ollama", "gemini"):
+        console.print(
+            f"[red][FAIL][/red] Invalid --provider {provider!r}; expected 'ollama' or 'gemini'."
+        )
+        raise typer.Exit(code=1)
+    return norm
 
 
 @app.command("init-db")
@@ -50,11 +109,14 @@ def list_models(
         False, "--active-only", help="Show only enabled models"
     ),
 ) -> None:
-    """List the configured Ollama models, active flags, and per-stage overrides."""
+    """List the configured Ollama/Gemini models, active flags, and per-stage overrides."""
     cfg = load_models_config(models_config)
     specs = cfg.active_models if active_only else cfg.models
-    table = Table(title=f"Configured Ollama Models (host: {cfg.ollama_host})")
+    table = Table(
+        title=f"Configured Models (ollama: {cfg.ollama_host} | gemini: {cfg.api_base})"
+    )
     table.add_column("Model", style="bold cyan", no_wrap=True)
+    table.add_column("Provider", no_wrap=True)
     table.add_column("Active", no_wrap=True)
     table.add_column("Arch Label")
     table.add_column("Runtime")
@@ -72,6 +134,7 @@ def list_models(
         )
         table.add_row(
             spec.name,
+            spec.provider,
             active_label,
             spec.arch_label,
             spec.runtime,
@@ -126,8 +189,14 @@ def check(
         None, "--tasks-config", help="Path to tasks_pilot.yaml"
     ),
     db_path: Optional[Path] = typer.Option(None, "--db-path", help="Path to SQLite DB"),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Check only one provider: ollama or gemini"
+    ),
     ollama_host: Optional[str] = typer.Option(
         None, "--ollama-host", help="Override Ollama API host URL"
+    ),
+    api_base: Optional[str] = typer.Option(
+        None, "--api-base", help="Override Gemini API base URL"
     ),
     smoke_image: Optional[str] = typer.Option(
         None, "--smoke-image", help="Docker image to boot for linux/amd64 smoke test"
@@ -141,6 +210,9 @@ def check(
     skip_ollama: bool = typer.Option(
         False, "--skip-ollama", help="Skip Ollama reachability and model checks"
     ),
+    skip_gemini: bool = typer.Option(
+        False, "--skip-gemini", help="Skip Gemini API reachability and model checks"
+    ),
     skip_docker: bool = typer.Option(
         False, "--skip-docker", help="Skip Docker daemon and container checks"
     ),
@@ -148,13 +220,24 @@ def check(
         False, "--all-models", help="Check staged/disabled models in addition to active ones"
     ),
 ) -> None:
-    """Verify SQLite telemetry DB, Ollama models, and Docker linux/amd64 sandbox."""
+    """Verify SQLite telemetry DB, Ollama/Gemini API access, and Docker linux/amd64 sandbox."""
+    selected_provider = _validate_provider_flag(provider)
     models_cfg = load_models_config(models_config)
     tasks_cfg = load_tasks_config(tasks_config)
     resolved_db = resolve_db_path(db_path)
-    resolved_host = resolve_ollama_host(models_cfg, ollama_host)
-    target_models = models_cfg.models if all_models else models_cfg.active_models
-    staged_count = len(models_cfg.models) - len(models_cfg.active_models)
+    resolved_ollama = resolve_ollama_host(models_cfg, ollama_host)
+    resolved_api = resolve_api_base(models_cfg, api_base)
+    base_models = models_cfg.models if all_models else models_cfg.active_models
+    target_models = (
+        [m for m in base_models if m.provider == selected_provider]
+        if selected_provider
+        else base_models
+    )
+    staged_count = sum(
+        1
+        for m in models_cfg.models
+        if not m.enabled and (selected_provider is None or m.provider == selected_provider)
+    )
 
     has_failure = False
 
@@ -163,23 +246,27 @@ def check(
     db.init_schema()
     console.print(f"[green][OK][/green] SQLite telemetry DB ready: {resolved_db}")
 
-    # 2. Ollama check
-    if skip_ollama:
-        console.print("[yellow][SKIP][/yellow] Ollama checks skipped")
-    else:
-        with OllamaClient(host=resolved_host, timeout_sec=models_cfg.default_timeout_sec) as client:
+    # 2. Provider checks (Ollama / Gemini)
+    ollama_models = [m for m in target_models if m.provider == "ollama"]
+    gemini_models = [m for m in target_models if m.provider == "gemini"]
+
+    if skip_ollama or (selected_provider == "gemini"):
+        if not selected_provider:
+            console.print("[yellow][SKIP][/yellow] Ollama checks skipped")
+    elif ollama_models:
+        with OllamaClient(host=resolved_ollama, timeout_sec=models_cfg.default_timeout_sec) as client:
             ok, info = client.ping()
             if not ok:
                 has_failure = True
                 console.print(
-                    f"[red][FAIL][/red] Ollama unreachable at {resolved_host}: {info}"
+                    f"[red][FAIL][/red] Ollama unreachable at {resolved_ollama}: {info}"
                 )
             else:
                 console.print(
-                    f"[green][OK][/green] Ollama reachable at {resolved_host} (version: {info})"
+                    f"[green][OK][/green] Ollama reachable at {resolved_ollama} (version: {info})"
                 )
                 try:
-                    statuses = client.check_models(target_models)
+                    statuses = client.check_models(ollama_models)
                 except OllamaError as exc:
                     has_failure = True
                     console.print(f"[red][FAIL][/red] Failed listing Ollama models: {exc}")
@@ -189,7 +276,6 @@ def check(
                     table.add_column("Status")
                     table.add_column("Matched Tag", no_wrap=True)
                     table.add_column("Notes")
-
                     for item in statuses:
                         if item.available:
                             table.add_row(
@@ -207,11 +293,51 @@ def check(
                                 f"Run: ollama pull {item.name}",
                             )
                     console.print(table)
-                    if not all_models and staged_count > 0:
-                        console.print(
-                            f"[dim]{staged_count} staged model(s) skipped; "
-                            "pass --all-models to include them.[/dim]"
-                        )
+
+    if skip_gemini or (selected_provider == "ollama"):
+        if not selected_provider:
+            console.print("[yellow][SKIP][/yellow] Gemini API checks skipped")
+    elif gemini_models:
+        with GeminiClient(host=resolved_api, timeout_sec=models_cfg.default_timeout_sec) as client:
+            ok, info = client.ping()
+            if not ok:
+                has_failure = True
+                console.print(f"[red][FAIL][/red] Gemini API unavailable at {resolved_api}: {info}")
+            else:
+                console.print(f"[green][OK][/green] {info} at {resolved_api}")
+                try:
+                    statuses = client.check_models(gemini_models)
+                except OllamaError as exc:
+                    has_failure = True
+                    console.print(f"[red][FAIL][/red] Failed checking Gemini models: {exc}")
+                else:
+                    table = Table(title="Gemini Model Availability")
+                    table.add_column("Configured Model", style="bold", no_wrap=True)
+                    table.add_column("Status")
+                    table.add_column("Matched Tag", no_wrap=True)
+                    table.add_column("Notes")
+                    for item in statuses:
+                        if item.available:
+                            table.add_row(
+                                item.name,
+                                "[green]AVAILABLE[/green]",
+                                item.matched_tag or item.name,
+                                "",
+                            )
+                        else:
+                            has_failure = True
+                            table.add_row(
+                                item.name,
+                                "[red]MISSING[/red]",
+                                "-",
+                                f"Check model ID and API-key access: {item.name}",
+                            )
+                    console.print(table)
+
+    if not all_models and staged_count > 0 and not (skip_ollama and skip_gemini):
+        console.print(
+            f"[dim]{staged_count} staged model(s) skipped; pass --all-models to include them.[/dim]"
+        )
 
     # 3. Docker & optional smoke-test check
     if skip_docker:
@@ -289,7 +415,7 @@ def prune() -> None:
 
 @app.command("run")
 def run_cmd(
-    model: str = typer.Option(..., "--model", help="Ollama model name from config/models.yaml"),
+    model: str = typer.Option(..., "--model", help="Model name from config/models.yaml"),
     task: Optional[str] = typer.Option(None, "--task", help="Optional single task_id to run"),
     models_config: Optional[Path] = typer.Option(
         None, "--models-config", help="Path to models.yaml"
@@ -300,6 +426,9 @@ def run_cmd(
     db_path: Optional[Path] = typer.Option(None, "--db-path", help="Path to SQLite DB"),
     ollama_host: Optional[str] = typer.Option(
         None, "--ollama-host", help="Override Ollama API host URL"
+    ),
+    api_base: Optional[str] = typer.Option(
+        None, "--api-base", help="Override Gemini API base URL"
     ),
     workspaces_dir: Optional[Path] = typer.Option(
         None, "--workspaces-dir", help="Directory for per-run workspace artifacts"
@@ -330,25 +459,35 @@ def run_cmd(
     think: Optional[bool] = typer.Option(
         None,
         "--think/--no-think",
-        help="Override Stage 2 thinking mode (default: use models.yaml preset)",
+        help="Override Stage 2 reasoning effort; Gemini 4 uses low effort for --no-think",
     ),
     unload_after: bool = typer.Option(
         False,
         "--unload-after/--no-unload-after",
-        help="Unload Ollama model(s) with keep_alive=0 after run completes",
+        help="Compatibility option; remote Gemini models are not unloaded",
     ),
 ) -> None:
     """Run the Stage 1 -> 3 pipeline for one model across 1 or all pilot tasks."""
     models_cfg = load_models_config(models_config)
     tasks_cfg = load_tasks_config(tasks_config)
     resolved_db = resolve_db_path(db_path)
-    resolved_host = resolve_ollama_host(models_cfg, ollama_host)
+    resolved_ollama = resolve_ollama_host(models_cfg, ollama_host)
+    resolved_api = resolve_api_base(models_cfg, api_base)
 
     try:
         target_model = models_cfg.get_model(model)
     except KeyError as exc:
         console.print(f"[red][FAIL][/red] {exc}")
         raise typer.Exit(code=1) from exc
+
+    needed_providers = [target_model.provider]
+    if respect_stage_overrides:
+        for stage in ("discovery", "patcher", "verifier"):
+            stage_spec = models_cfg.resolve_stage_model(
+                stage, target_model.name, respect_stage_overrides=True
+            )
+            if stage_spec.provider not in needed_providers:
+                needed_providers.append(stage_spec.provider)
 
     if task:
         try:
@@ -371,18 +510,26 @@ def run_cmd(
         ts = datetime.now().strftime("%H:%M:%S")
         console.print(f"[dim][{ts}][/dim] {escape(msg)}")
 
-    with OllamaClient(
-        host=resolved_host, timeout_sec=models_cfg.default_timeout_sec
-    ) as ollama_client:
+    with ExitStack() as stack:
+        clients = _open_provider_clients(
+            stack,
+            needed_providers,
+            ollama_host=resolved_ollama,
+            api_base=resolved_api,
+            timeout_sec=models_cfg.default_timeout_sec,
+            gemini_safety_settings=models_cfg.gemini_safety_settings,
+        )
+        primary_client = clients[target_model.provider]
         try:
             summary = run_benchmark(
                 models_cfg=models_cfg,
                 tasks=selected_tasks,
                 model_name=target_model.name,
                 db=db,
-                ollama_client=ollama_client,
+                ollama_client=primary_client,
                 docker_runner=docker_runner,
                 workspaces_dir=workspaces_dir,
+                provider_clients=clients,
                 max_retries=max_retries,
                 fuzz_timeout_sec=fuzz_timeout,
                 max_patch_turns=max_patch_turns,
@@ -430,7 +577,7 @@ def run_cmd(
             str(item.retry_count),
             str(item.total_tokens),
             f"{item.avg_tokens_per_sec:.2f}",
-            f"{total_dur:.2f}",
+            format_duration(total_dur),
         )
 
     console.print(table)
@@ -450,8 +597,11 @@ def sweep_cmd(
     all_models: bool = typer.Option(
         False, "--all-models", help="Include staged/disabled models in sweep"
     ),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Sweep only one provider: ollama or gemini"
+    ),
     skip_missing_models: bool = typer.Option(
-        False, "--skip-missing-models", help="Skip models not pulled in Ollama instead of failing"
+        False, "--skip-missing-models", help="Skip models unavailable in Ollama or Gemini API"
     ),
     task: Optional[str] = typer.Option(None, "--task", help="Optional single task_id to sweep"),
     models_config: Optional[Path] = typer.Option(
@@ -463,6 +613,9 @@ def sweep_cmd(
     db_path: Optional[Path] = typer.Option(None, "--db-path", help="Path to SQLite DB"),
     ollama_host: Optional[str] = typer.Option(
         None, "--ollama-host", help="Override Ollama API host URL"
+    ),
+    api_base: Optional[str] = typer.Option(
+        None, "--api-base", help="Override Gemini API base URL"
     ),
     workspaces_dir: Optional[Path] = typer.Option(
         None, "--workspaces-dir", help="Directory for per-run workspace artifacts"
@@ -493,14 +646,36 @@ def sweep_cmd(
     think: Optional[bool] = typer.Option(
         None,
         "--think/--no-think",
-        help="Override Stage 2 thinking mode for thinking-capable models",
+        help="Override Stage 2 reasoning effort; Gemini 4 uses low effort for --no-think",
     ),
 ) -> None:
-    """Sweep pilot tasks sequentially across configured Ollama models with unloading & pruning."""
+    """Sweep pilot tasks sequentially across configured Ollama and/or Gemini models."""
+    selected_provider = _validate_provider_flag(provider)
     models_cfg = load_models_config(models_config)
     tasks_cfg = load_tasks_config(tasks_config)
     resolved_db = resolve_db_path(db_path)
-    resolved_host = resolve_ollama_host(models_cfg, ollama_host)
+    resolved_ollama = resolve_ollama_host(models_cfg, ollama_host)
+    resolved_api = resolve_api_base(models_cfg, api_base)
+
+    try:
+        if model:
+            candidate_specs: list[ModelSpec] = [models_cfg.get_model(name) for name in model]
+        elif all_models:
+            candidate_specs = list(models_cfg.models)
+        else:
+            candidate_specs = list(models_cfg.active_models)
+    except KeyError as exc:
+        console.print(f"[red][FAIL][/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if selected_provider:
+        candidate_specs = [m for m in candidate_specs if m.provider == selected_provider]
+    if not candidate_specs:
+        console.print("[red][FAIL][/red] No models selected for sweep.")
+        raise typer.Exit(code=1)
+
+    needed_providers = list(dict.fromkeys(spec.provider for spec in candidate_specs))
+    sweep_model_names = [spec.name for spec in candidate_specs]
 
     if task:
         try:
@@ -523,20 +698,28 @@ def sweep_cmd(
         ts = datetime.now().strftime("%H:%M:%S")
         console.print(f"[dim][{ts}][/dim] {escape(msg)}")
 
-    with OllamaClient(
-        host=resolved_host, timeout_sec=models_cfg.default_timeout_sec
-    ) as ollama_client:
+    with ExitStack() as stack:
+        clients = _open_provider_clients(
+            stack,
+            needed_providers,
+            ollama_host=resolved_ollama,
+            api_base=resolved_api,
+            timeout_sec=models_cfg.default_timeout_sec,
+            gemini_safety_settings=models_cfg.gemini_safety_settings,
+        )
+        primary_client = clients[needed_providers[0]]
         try:
             sweep_summary = run_sweep(
                 models_cfg=models_cfg,
                 tasks=selected_tasks,
                 db=db,
-                ollama_client=ollama_client,
+                ollama_client=primary_client,
                 docker_runner=docker_runner,
-                model_names=model,
+                model_names=sweep_model_names,
                 all_models=all_models,
                 skip_missing_models=skip_missing_models,
                 workspaces_dir=workspaces_dir,
+                provider_clients=clients,
                 max_retries=max_retries,
                 fuzz_timeout_sec=fuzz_timeout,
                 max_patch_turns=max_patch_turns,
@@ -584,7 +767,7 @@ def sweep_cmd(
             f"{s2_pass}/{len(run_item.tasks)}",
             f"{s3_pass}/{len(run_item.tasks)}",
             f"{avg_retries:.2f}",
-            f"{avg_dur:.2f}",
+            format_duration(avg_dur),
             f"{avg_tok:.2f}",
         )
 

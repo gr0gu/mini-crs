@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import httpx
 
 from mini_crs.config import ModelSpec
 from mini_crs.llm.ollama_client import (
+    GeminiClient,
     OllamaClient,
+    mask_secret,
     parse_fallback_tool_calls,
     prepare_fallback_messages,
     strip_thinking_tags,
@@ -57,6 +60,13 @@ def _xploiter_spec() -> ModelSpec:
         thinking_format="none",
         temperature=0.2,
     )
+
+
+def test_mask_secret_preserves_only_suffix() -> None:
+    assert mask_secret("") == ""
+    assert mask_secret("abcd") == "****"
+    assert mask_secret("my-api-key", visible_chars=4) == "******-key"
+    assert mask_secret("secret", visible_chars=0) == "******"
 
 
 def test_strip_thinking_tags_qwen_gemma_and_native() -> None:
@@ -311,6 +321,311 @@ def test_check_models_and_unload_model() -> None:
         "/api/generate",
         {"model": "gemma4:12b-mlx", "prompt": "", "keep_alive": 0},
     )
+
+
+def test_gemini_api_auth_function_call_and_high_thinking() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if request.method == "GET":
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json={"models": []})
+            return httpx.Response(200, json={"name": "models/gemini-4-helium"})
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "gemini-4-helium",
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "Inspect the source first.", "thought": True},
+                                {
+                                    "functionCall": {
+                                        "id": "call_1",
+                                        "name": "read_file",
+                                        "args": {"path": "/src/vuln.c"},
+                                    }
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 40,
+                    "candidatesTokenCount": 8,
+                    "thoughtsTokenCount": 4,
+                },
+            },
+        )
+
+    spec = ModelSpec(
+        name="gemini-4-helium",
+        provider="gemini",
+        arch_label="Gemini 4 Helium",
+        runtime="API",
+        num_ctx=32768,
+        num_predict=512,
+        thinking_format="gemini4",
+        think=True,
+    )
+    safety = [
+        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_ONLY_HIGH"}
+    ]
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        transport=transport,
+    ) as http_client:
+        client = GeminiClient(
+            api_key="test-key",
+            http_client=http_client,
+            safety_settings=safety,
+        )
+        assert client.ping() == (True, "Gemini API reachable")
+        availability = client.check_models([spec])
+        response = client.chat(
+            spec,
+            [
+                {"role": "system", "content": "Use the code tools."},
+                {"role": "user", "content": "Inspect the vulnerability."},
+            ],
+            tools=SAMPLE_TOOLS,
+        )
+        client.chat(
+            spec,
+            [{"role": "user", "content": "Return JSON."}],
+            think=False,
+            response_format="json",
+        )
+
+    assert availability[0].available is True
+    assert availability[0].matched_tag == "gemini-4-helium"
+    assert captured[0].headers["x-goog-api-key"] == "test-key"
+    chat_request = captured[-2]
+    assert chat_request.url.path.endswith("/models/gemini-4-helium:generateContent")
+    assert chat_request.headers["x-goog-api-key"] == "test-key"
+    payload = json.loads(chat_request.content.decode("utf-8"))
+    assert "_mini_crs_model" not in payload
+    assert payload["systemInstruction"] == {"parts": [{"text": "Use the code tools."}]}
+    assert payload["contents"] == [
+        {"role": "user", "parts": [{"text": "Inspect the vulnerability."}]}
+    ]
+    assert payload["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "HIGH",
+        "includeThoughts": True,
+    }
+    assert payload["generationConfig"]["maxOutputTokens"] == 512
+    assert payload["safetySettings"] == safety
+    assert payload["tools"][0]["functionDeclarations"][0]["name"] == "read_file"
+    assert response.tool_calls[0].name == "read_file"
+    assert response.tool_calls[0].arguments == {"path": "/src/vuln.c"}
+    assert response.thinking == "Inspect the source first."
+    assert response.total_tokens == 52
+    low_effort_payload = json.loads(captured[-1].content.decode("utf-8"))
+    assert low_effort_payload["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
+    assert low_effort_payload["generationConfig"]["responseMimeType"] == "application/json"
+
+
+def test_gemini_api_fails_explicitly_without_key(monkeypatch: Any) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    client = GeminiClient()
+
+    ok, detail = client.ping()
+
+    assert ok is False
+    assert detail is not None
+    assert "GEMINI_API_KEY" in detail
+
+
+def test_gemini_empty_response_logs_metadata(caplog: Any) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "gemini-4-helium",
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"role": "model", "parts": []},
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 12,
+                    "candidatesTokenCount": 0,
+                    "thoughtsTokenCount": 1024,
+                },
+            },
+        )
+
+    spec = ModelSpec(
+        name="gemini-4-helium",
+        provider="gemini",
+        arch_label="Gemini 4 Helium",
+        runtime="API",
+        num_ctx=32768,
+    )
+    with httpx.Client(
+        base_url=GeminiClient.API_BASE,
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = GeminiClient(api_key="test-key", http_client=http_client)
+        caplog.set_level(logging.WARNING, logger="mini_crs.llm.ollama_client")
+        resp = client.chat(spec, [{"role": "user", "content": "do-not-log-this-prompt"}])
+
+    assert resp.finish_reason == "length"
+    assert resp.completion_tokens == 1024
+    assert "finish_reason='length'" in caplog.text
+    assert "reasoning tokens may have exhausted maxOutputTokens" in caplog.text
+    assert "do-not-log-this-prompt" not in caplog.text
+
+
+def test_gemini_multiturn_tool_replay_preserves_thought_signature_and_groups_responses() -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        if len(captured_payloads) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "modelVersion": "gemini-4-helium",
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "id": "call_sig_1",
+                                            "name": "read_file",
+                                            "args": {"path": "/src/vuln.c"},
+                                        },
+                                        "thoughtSignature": "sig_abc123",
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 10},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "gemini-4-helium",
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"role": "model", "parts": [{"text": "Done."}]},
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 45, "candidatesTokenCount": 5},
+            },
+        )
+
+    spec = ModelSpec(
+        name="gemini-4-helium",
+        provider="gemini",
+        arch_label="Gemini 4 Helium",
+        runtime="API",
+        num_ctx=32768,
+        num_predict=4096,
+        thinking_format="gemini4",
+        think=True,
+    )
+    with httpx.Client(
+        base_url=GeminiClient.API_BASE,
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = GeminiClient(api_key="test-key", http_client=http_client)
+        first = client.chat(
+            spec,
+            [{"role": "user", "content": "Inspect /src/vuln.c"}],
+            tools=SAMPLE_TOOLS,
+        )
+        tc = first.tool_calls[0]
+        assert tc.extra_content == {"google": {"thought_signature": "sig_abc123"}}
+        second = client.chat(
+            spec,
+            [
+                {"role": "user", "content": "Inspect /src/vuln.c"},
+                {
+                    "role": "assistant",
+                    "content": first.content,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": tc.arguments},
+                            "extra_content": tc.extra_content,
+                        }
+                    ],
+                },
+                {"role": "tool", "name": tc.name, "content": "1: int main() {}"},
+                {"role": "tool", "name": "search_code", "content": "no match"},
+            ],
+            tools=SAMPLE_TOOLS,
+        )
+
+    assert second.finish_reason == "stop"
+    replayed = captured_payloads[1]["contents"]
+    assert replayed[1]["role"] == "model"
+    assert replayed[1]["parts"][0]["functionCall"] == {
+        "name": "read_file",
+        "args": {"path": "/src/vuln.c"},
+    }
+    assert replayed[1]["parts"][0]["thoughtSignature"] == "sig_abc123"
+    # Consecutive tool messages are grouped into one user turn
+    assert replayed[2]["role"] == "user"
+    assert len(replayed[2]["parts"]) == 2
+    assert replayed[2]["parts"][0]["functionResponse"]["name"] == "read_file"
+    assert replayed[2]["parts"][1]["functionResponse"]["name"] == "search_code"
+
+
+def test_gemini_safety_and_prompt_block_set_content_filter_reason(caplog: Any) -> None:
+    responses = iter(
+        [
+            {
+                "modelVersion": "gemini-4-helium",
+                "candidates": [{"finishReason": "SAFETY", "content": {"parts": []}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 0},
+            },
+            {
+                "promptFeedback": {"blockReason": "SAFETY"},
+                "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 0},
+            },
+        ]
+    )
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    spec = ModelSpec(
+        name="gemini-4-helium",
+        provider="gemini",
+        arch_label="Gemini 4 Helium",
+        runtime="API",
+        num_ctx=32768,
+    )
+    with httpx.Client(
+        base_url=GeminiClient.API_BASE,
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = GeminiClient(api_key="test-key", http_client=http_client)
+        caplog.set_level(logging.WARNING, logger="mini_crs.llm.ollama_client")
+        r1 = client.chat(spec, [{"role": "user", "content": "hello"}])
+        r2 = client.chat(spec, [{"role": "user", "content": "hello"}])
+
+    assert r1.finish_reason == "content_filter: SAFETY"
+    assert r2.finish_reason == "content_filter: SAFETY"
+    assert "safety/content filter" in caplog.text
+    assert "prompt blocked by safety/content filter" in caplog.text
 
 
 def test_runtime_auto_fallback_on_does_not_support_thinking_and_caching() -> None:

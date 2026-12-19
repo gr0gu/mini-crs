@@ -387,7 +387,7 @@ def generate_patch(
                 think=turn_think,
             )
         except OllamaError as exc:
-            last_error = f"Ollama chat failed on turn {turn}: {exc}"
+            last_error = f"Model API chat failed on turn {turn}: {exc}"
             if log_fn is not None:
                 log_fn(f"[Stage 2] {last_error}")
             trace.append(
@@ -434,18 +434,21 @@ def generate_patch(
         )
 
         if resp.tool_calls:
+            serialized_calls: list[dict[str, Any]] = []
+            for tc in resp.tool_calls:
+                call_dict: dict[str, Any] = {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments},
+                }
+                if tc.extra_content is not None:
+                    call_dict["extra_content"] = tc.extra_content
+                serialized_calls.append(call_dict)
             messages.append(
                 {
                     "role": "assistant",
                     "content": resp.content,
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {"name": tc.name, "arguments": tc.arguments},
-                        }
-                        for tc in resp.tool_calls
-                    ],
+                    "tool_calls": serialized_calls,
                 }
             )
             for tc in resp.tool_calls:
@@ -484,6 +487,7 @@ def generate_patch(
                 messages.append(
                     {
                         "role": "tool",
+                        "tool_call_id": tc.id,
                         "name": tc.name,
                         "content": tool_output,
                     }
@@ -567,16 +571,27 @@ def generate_patch(
             }
         )
         if turn < max_turns:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "No valid patch was applied or extracted yet. Use `edit_file` to edit "
-                        "the source directly, or output a valid unified diff (`--- `, `+++ `, `@@ `) "
-                        "inside a ```diff block."
-                    ),
-                }
-            )
+            if not resp.content.strip() and resp.finish_reason == "length":
+                nudge = (
+                    "Your previous response hit the token limit before emitting a patch. "
+                    "Be concise and call `edit_file` directly or output a minimal ```diff block."
+                )
+            elif not resp.content.strip() and resp.finish_reason.startswith("content_filter"):
+                nudge = (
+                    "Your previous response was filtered. Focus strictly on defensive bug fixing "
+                    "and apply a minimal fix with `edit_file` or a ```diff block."
+                )
+            else:
+                nudge = (
+                    "No valid patch was applied or extracted yet. Use `edit_file` to edit "
+                    "the source directly, or output a valid unified diff (`--- `, `+++ `, `@@ `) "
+                    "inside a ```diff block."
+                )
+            messages.append({"role": "user", "content": nudge})
+        elif not resp.content.strip() and (
+            resp.finish_reason == "length" or resp.finish_reason.startswith("content_filter")
+        ):
+            last_error = f"Model stopped with finish_reason={resp.finish_reason} and no patch output."
         else:
             last_error = "Model did not produce a valid unified diff within max turns."
 

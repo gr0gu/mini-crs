@@ -1,16 +1,44 @@
 ollama_host: "http://localhost:11434"
-default_timeout_sec: 180
+api_base: "https://generativelanguage.googleapis.com/v1beta"
+default_timeout_sec: 600
+
+# Configurable Gemini safetySettings sent to native `:generateContent`.
+# Thresholds: BLOCK_NONE, OFF, BLOCK_ONLY_HIGH, BLOCK_MEDIUM_AND_ABOVE, BLOCK_LOW_AND_ABOVE
+# (Note: Google may still enforce mandatory server-side SAFETY blocks on some requests.)
+gemini_safety_settings:
+  - category: "HARM_CATEGORY_DANGEROUS_CONTENT"
+    threshold: "OFF"
+  - category: "HARM_CATEGORY_HARASSMENT"
+    threshold: "OFF"
+  - category: "HARM_CATEGORY_HATE_SPEECH"
+    threshold: "OFF"
+  - category: "HARM_CATEGORY_SEXUALLY_EXPLICIT"
+    threshold: "OFF"
 
 # Optional per-stage model overrides (null = use the active run's model).
-# Example later: discovery: "gemma4:12b-mlx", patcher: "qwen3:30b"
+# Example: discovery: "gemma4:12b-mlx", patcher: "gemini-4-helium"
 stage_models:
-  discovery: null
-  patcher: null
+  discovery: "gemma4:12b-mlx"
+  patcher: "gemini-4-helium"
   verifier: null
 
 models:
+  - name: "gemini-4-helium"
+    enabled: true
+    provider: "gemini"
+    arch_label: "Gemini 4 Helium"
+    runtime: "API"
+    num_ctx: 32768
+    num_predict: 16384
+    supports_native_tools: true
+    thinking_format: "gemini4"
+    think: true
+    temperature: 1.0
+    notes: "Gemini API with high thinking; requires GEMINI_API_KEY."
+
   - name: "gemma4:12b-mlx"
     enabled: true
+    provider: "ollama"
     arch_label: "12B MLX"
     runtime: "MLX"
     num_ctx: 32768
@@ -23,6 +51,7 @@ models:
 
   - name: "xploiter/the-xploiter:latest"
     enabled: true
+    provider: "ollama"
     arch_label: "9.2GB Security"
     runtime: "GGUF"
     num_ctx: 16384
@@ -35,6 +64,7 @@ models:
   # Staged models for later pulls / multi-stage sweeps
   - name: "gemma4:26b-mlx"
     enabled: false
+    provider: "ollama"
     arch_label: "26B-A4B MLX"
     runtime: "MLX"
     num_ctx: 32768
@@ -47,6 +77,7 @@ models:
 
   - name: "qwen3:30b"
     enabled: false
+    provider: "ollama"
     arch_label: "30B-A3B MoE"
     runtime: "GGUF"
     num_ctx: 32768

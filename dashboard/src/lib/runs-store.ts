@@ -101,6 +101,25 @@ async function checkOllama(host: string): Promise<{ connected: boolean; version:
   }
 }
 
+async function checkGemini(
+  apiBase: string
+): Promise<{ configured: boolean; connected: boolean }> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
+  if (!apiKey) {
+    return { configured: false, connected: false };
+  }
+  try {
+    const resp = await fetch(`${apiBase.replace(/\/$/, "")}/models?pageSize=1`, {
+      headers: { "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(1500),
+      cache: "no-store",
+    });
+    return { configured: true, connected: resp.ok };
+  } catch {
+    return { configured: true, connected: false };
+  }
+}
+
 interface RawTaskJoinRow {
   id: number;
   run_id: string;
@@ -137,19 +156,38 @@ export async function loadDashboardData(modelFilter?: string): Promise<Dashboard
   if (!ollamaHost.startsWith("http://") && !ollamaHost.startsWith("https://")) {
     ollamaHost = `http://${ollamaHost}`;
   }
+  let apiBase =
+    process.env.GEMINI_API_BASE?.trim() ||
+    "https://generativelanguage.googleapis.com/v1beta";
 
   let configuredModels: ConfiguredModel[] = [];
   const modelsYamlPath = path.join(repoRoot, "config", "models.yaml");
   if (fs.existsSync(modelsYamlPath)) {
     const rawModels = YAML.parse(fs.readFileSync(modelsYamlPath, "utf8")) as {
       ollama_host?: string;
+      api_base?: string;
       models?: ConfiguredModel[];
     };
     if (!process.env.OLLAMA_HOST && rawModels?.ollama_host) {
       ollamaHost = rawModels.ollama_host;
     }
-    configuredModels = Array.isArray(rawModels?.models) ? rawModels.models : [];
+    if (!process.env.GEMINI_API_BASE && rawModels?.api_base) {
+      apiBase = rawModels.api_base;
+    }
+    configuredModels = Array.isArray(rawModels?.models)
+      ? rawModels.models.map((m) => ({
+          ...m,
+          provider: m.provider || (m.runtime === "API" ? "gemini" : "ollama"),
+        }))
+      : [];
   }
+
+  const activeProviders = Array.from(
+    new Set(configuredModels.filter((m) => m.enabled).map((m) => m.provider || "ollama"))
+  );
+  const checkOllamaEnabled =
+    activeProviders.length === 0 || activeProviders.includes("ollama");
+  const checkGeminiEnabled = activeProviders.includes("gemini");
 
   let configuredTasks: { task_id: string; repo_name: string; docker_image: string }[] = [];
   const tasksYamlPath = path.join(repoRoot, "config", "tasks_pilot.yaml");
@@ -160,13 +198,27 @@ export async function loadDashboardData(modelFilter?: string): Promise<Dashboard
     configuredTasks = Array.isArray(rawTasks?.tasks) ? rawTasks.tasks : [];
   }
 
-  const ollamaStatus = await checkOllama(ollamaHost);
+  const [ollamaStatus, geminiStatus] = await Promise.all([
+    checkOllamaEnabled
+      ? checkOllama(ollamaHost)
+      : Promise.resolve({ connected: false, version: null }),
+    checkGeminiEnabled
+      ? checkGemini(apiBase)
+      : Promise.resolve({
+          configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+          connected: false,
+        }),
+  ]);
   const dbExists = fs.existsSync(dbPath);
   if (!dbExists) {
     return {
       ollamaHost,
       ollamaConnected: ollamaStatus.connected,
       ollamaVersion: ollamaStatus.version,
+      apiBase,
+      geminiConfigured: geminiStatus.configured,
+      geminiConnected: geminiStatus.connected,
+      activeProviders,
       dbPath,
       dbExists: false,
       configuredModels,
@@ -263,6 +315,10 @@ export async function loadDashboardData(modelFilter?: string): Promise<Dashboard
     ollamaHost,
     ollamaConnected: ollamaStatus.connected,
     ollamaVersion: ollamaStatus.version,
+    apiBase,
+    geminiConfigured: geminiStatus.configured,
+    geminiConnected: geminiStatus.connected,
+    activeProviders,
     dbPath,
     dbExists: true,
     configuredModels,

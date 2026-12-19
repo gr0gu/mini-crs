@@ -113,7 +113,7 @@ function buildComparisonRows(
       appendRow(
         modelName,
         items[0]?.model_arch_label || "Custom",
-        "Ollama",
+        modelName.startsWith("gemini-") ? "API" : "Ollama",
         true
       );
     }
@@ -135,12 +135,12 @@ export function ModelComparison({
         <div>
           <CardTitle>Model Matrix Comparison</CardTitle>
           <CardDescription>
-            Latest pass rates per task across configured MLX &amp; GGUF models (click a row to filter)
+            Latest pass rates per task across configured API, MLX &amp; GGUF models (click a row to filter)
           </CardDescription>
         </div>
       </CardHeader>
       <CardContent>
-        <Table label="4-Model Benchmark Comparison">
+        <Table label="Model Benchmark Comparison">
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead>Model &amp; Runtime</TableHead>
@@ -177,7 +177,13 @@ export function ModelComparison({
                       <span className="font-mono font-medium text-zinc-950 dark:text-zinc-50">
                         {row.name}
                       </span>
-                      <Badge variant={row.runtime === "MLX" ? "default" : "secondary"}>
+                      <Badge
+                        variant={
+                          row.runtime === "API" || row.runtime === "MLX"
+                            ? "default"
+                            : "secondary"
+                        }
+                      >
                         {row.runtime}
                       </Badge>
                       <Badge variant="outline">{row.archLabel}</Badge>

@@ -243,7 +243,7 @@ def test_run_discovery_captures_poc_and_asan_report(tmp_path: Path) -> None:
     assert res.total_tokens == 110
     assert seen_requests[0]["think"] is False
     assert seen_requests[0]["format"] == "json"
-    assert seen_requests[0]["options"]["num_predict"] == 1024
+    assert seen_requests[0]["options"]["num_predict"] == 384
     assert any("-rss_limit_mb=2048" in c for c in ctr.commands)
     assert (tmp_path / "poc.bin").read_bytes() == b"\x7fELFCRASH"
     assert "heap-buffer-overflow" in (tmp_path / "asan_report.txt").read_text(encoding="utf-8")
@@ -564,3 +564,137 @@ def test_find_harness_matches_token_in_multi_target_repo() -> None:
 
     harness = find_harness_for_binary(_MultiHarnessContainer(), "/out/coder_PNG_fuzzer", "/src")  # type: ignore[arg-type]
     assert harness == "/src/imagemagick/Magick++/fuzz/encoder_png_fuzzer.cc"
+
+
+def test_discovery_flattens_corpus_uses_fork_and_shares_budget_across_many_targets(
+    tmp_path: Path,
+) -> None:
+    targets = [f"/out/fuzz_{i}" for i in range(12)]
+    executed: list[str] = []
+    corpus_cmds: list[str] = []
+    fuzz_cmds: list[str] = []
+
+    class _ManyTargetContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            if "find /out" in cmd:
+                return ExecResult(exit_code=0, stdout="\n".join(targets) + "\n")
+            if "*_seed_corpus.zip" in cmd:
+                return ExecResult(
+                    exit_code=0,
+                    stdout="\n".join(f"{t}_seed_corpus.zip" for t in targets[:4]) + "\n",
+                )
+            if "zipfile.ZipFile" in cmd:
+                corpus_cmds.append(cmd)
+                return ExecResult(exit_code=0, stdout="2\n")
+            if "-artifact_prefix=/tmp/mini_crs_artifacts/" in cmd:
+                fuzz_cmds.append(cmd)
+                for t in targets:
+                    if f"{t} " in cmd:
+                        executed.append(t)
+                        break
+                return ExecResult(exit_code=0, duration_sec=10.0)
+            if "ls -1t /tmp/mini_crs_artifacts" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            return ExecResult(exit_code=0, stdout="")
+
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils",
+        docker_image="n132/arvo:47101-vul",
+        fuzz_timeout_sec=120,
+    )
+    res = run_discovery(
+        container=_ManyTargetContainer(),  # type: ignore[arg-type]
+        task=task,
+        workspace_dir=tmp_path,
+        skip_seed_llm=True,
+    )
+    assert res.poc_found is False
+    # All 12 targets get fuzzed instead of starving targets 5..12
+    assert len(executed) == 12
+    assert set(executed) == set(targets)
+    assert all("-fork=1 -ignore_crashes=1" in cmd for cmd in fuzz_cmds)
+    assert all("timeout -k 3" in cmd for cmd in fuzz_cmds)
+    # Flattened Python 3.5-compatible zip extraction
+    assert corpus_cmds and "os.path.basename" in corpus_cmds[0]
+    assert "unzip -j" in corpus_cmds[0]
+    assert ".is_dir()" not in corpus_cmds[0]
+
+
+def test_discovery_caches_empty_llm_seed_results_for_shared_harnesses(tmp_path: Path) -> None:
+    chat_calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        chat_calls.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemma4:12b-mlx",
+                "message": {"role": "assistant", "content": '{"seeds":[{"name":"bad","content":"0000'},
+                "prompt_eval_count": 50,
+                "eval_count": 384,
+                "eval_duration": 100_000_000,
+            },
+        )
+
+    class _SharedHarnessContainer(_DiscoveryFakeContainer):
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            cmd = command if isinstance(command, str) else " ".join(command)
+            if "find /out" in cmd:
+                return ExecResult(exit_code=0, stdout="/out/fuzz_a\n/out/fuzz_b\n")
+            if "*_seed_corpus.zip" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            if "if [ -f" in cmd and "-artifact_prefix=" not in cmd:
+                return ExecResult(exit_code=0, stdout="/src/shared.c\n")
+            if "awk -v s=" in cmd:
+                return ExecResult(exit_code=0, stdout="1: int LLVMFuzzerTestOneInput(){}")
+            if "-artifact_prefix=/tmp/mini_crs_artifacts/" in cmd:
+                return ExecResult(exit_code=0, duration_sec=5.0)
+            if "ls -1t /tmp/mini_crs_artifacts" in cmd:
+                return ExecResult(exit_code=0, stdout="")
+            return ExecResult(exit_code=0, stdout="")
+
+    spec = ModelSpec(
+        name="gemma4:12b-mlx",
+        provider="ollama",
+        arch_label="12B MLX",
+        runtime="MLX",
+        num_ctx=32768,
+    )
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils",
+        docker_image="n132/arvo:47101-vul",
+        fuzz_timeout_sec=30,
+    )
+    with httpx.Client(
+        base_url="http://localhost:11434",
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = OllamaClient(http_client=http_client)
+        res = run_discovery(
+            container=_SharedHarnessContainer(),  # type: ignore[arg-type]
+            task=task,
+            workspace_dir=tmp_path,
+            ollama_client=client,
+            model=spec,
+            skip_seed_llm=False,
+        )
+
+    assert res.poc_found is False
+    assert len(chat_calls) == 1
+    assert chat_calls[0]["options"]["num_predict"] == 384

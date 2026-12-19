@@ -488,16 +488,18 @@ def parse_seed_specs(raw_text: str) -> list[tuple[str, bytes]]:
 
 def _build_seed_generation_messages(harness_path: str, harness_code: str) -> list[dict[str, str]]:
     system_prompt = (
-        "You are a software QA engineer generating minimal initial fuzzing corpus seeds "
-        "to maximize code coverage of a libFuzzer harness. Output ONLY valid JSON matching:\n"
-        '{"seeds": [{"name": "seed1", "encoding": "hex", "content": "7f454c46..."}]}\n'
-        'Generate exactly 3 compact seeds (each content under 64 characters). '
+        "You are a software engineer writing minimal unit-test sample inputs "
+        "to exercise the normal code branches of a C input parser function. "
+        "Output ONLY valid JSON matching:\n"
+        '{"seeds": [{"name": "sample1", "encoding": "hex", "content": "4142430a"}]}\n'
+        'Generate exactly 3 compact sample inputs (each content under 64 characters). '
         'Allowed encodings: "utf-8", "hex", or "base64". No markdown or commentary.'
     )
     user_prompt = (
-        f"Harness file: {harness_path or 'unknown'}\n\n"
+        f"Source file: {harness_path or 'unknown'}\n\n"
         f"```c\n{harness_code}\n```\n\n"
-        'Output JSON object `{"seeds": [...]}` with 3 compact diverse seeds.'
+        'Return JSON object `{"seeds": [...]}` with 3 compact, diverse test inputs '
+        "covering distinct parsing branches."
     )
     return [
         {"role": "system", "content": system_prompt},
@@ -529,17 +531,23 @@ def _seed_existing_corpus(
     corpus_dir: str,
 ) -> int:
     zip_path = f"{fuzz_binary}_seed_corpus.zip"
+    py_script = (
+        "import os, zipfile; "
+        "z=zipfile.ZipFile(" + repr(zip_path) + "); "
+        "d=" + repr(corpus_dir) + "; "
+        "items=[m for m in z.infolist() if not m.filename.endswith('/')][:50]; "
+        "[open(os.path.join(d, 'corp_%02d_' % i + (os.path.basename(m.filename) or 'seed')), 'wb')"
+        ".write(z.read(m)) for i, m in enumerate(items)]"
+    )
     cmd = (
         f"if [ -f {shlex.quote(zip_path)} ]; then "
         "if command -v python3 >/dev/null 2>&1; then "
-        f"python3 -c \"import zipfile; z=zipfile.ZipFile({zip_path!r}); "
-        "[z.extract(m, " + repr(corpus_dir) + ") for m in z.infolist()[:50]]\" 2>/dev/null || true; "
+        f"python3 -c {shlex.quote(py_script)} 2>/dev/null || true; "
         "elif command -v unzip >/dev/null 2>&1; then "
-        f"unzip -Z1 {shlex.quote(zip_path)} 2>/dev/null | head -n 50 | "
-        f"xargs -r -d '\\n' unzip -qq -o {shlex.quote(zip_path)} -d {shlex.quote(corpus_dir)} 2>/dev/null || true; "
+        f"unzip -j -qq -o {shlex.quote(zip_path)} -d {shlex.quote(corpus_dir)} 2>/dev/null || true; "
         "fi; "
         "fi; "
-        f"ls -1 {shlex.quote(corpus_dir)} | wc -l"
+        f"find {shlex.quote(corpus_dir)} -maxdepth 1 -type f | wc -l"
     )
     res = container.exec(cmd, timeout_sec=20)
     try:
@@ -594,10 +602,6 @@ def run_discovery(
     artifacts_dir = "/tmp/mini_crs_artifacts"
     seed_cache: dict[str, list[tuple[str, bytes]]] = {}
 
-    priority_set = {t for t in targets if f"{t}_seed_corpus.zip" in corpus_zips}
-    if not priority_set:
-        priority_set = set(targets[:4])
-
     fuzz_budget_remaining = float(timeout_budget)
     last_harness_path = ""
     last_seed_count = 0
@@ -610,13 +614,8 @@ def run_discovery(
         else:
             if remaining_int < 3:
                 break
-            if len(targets) <= 6:
-                remaining_slots = max(1, len(targets) - idx)
-                slice_sec = max(8, remaining_int // remaining_slots)
-            else:
-                remaining_priority = sum(1 for t in targets[idx:] if t in priority_set)
-                slots = remaining_priority if remaining_priority > 0 else max(1, len(targets) - idx)
-                slice_sec = max(10, remaining_int // slots)
+            remaining_slots = max(1, len(targets) - idx)
+            slice_sec = max(10, remaining_int // remaining_slots)
             slice_sec = min(remaining_int, slice_sec)
 
         harness_path = find_harness_for_binary(container, fuzz_binary, effective_source)
@@ -650,9 +649,10 @@ def run_discovery(
         )
 
         cache_key = harness_path or fuzz_binary
-        seed_pairs: list[tuple[str, bytes]] = list(seed_cache.get(cache_key, []))
+        cached_seeds = seed_cache.get(cache_key)
+        seed_pairs: list[tuple[str, bytes]] = list(cached_seeds) if cached_seeds is not None else []
         if (
-            not seed_pairs
+            cached_seeds is None
             and not skip_seed_llm
             and ollama_client is not None
             and model is not None
@@ -660,24 +660,33 @@ def run_discovery(
         ):
             _emit(log_fn, f"[Stage 1] Generating initial seeds with {model.name} (json, think=false)...")
             try:
+                seed_num_predict = (
+                    max(1024, model.num_predict) if model.provider == "gemini" else 384
+                )
                 seed_resp = ollama_client.chat(
                     model=model,
                     messages=_build_seed_generation_messages(harness_path, harness_code),
                     think=False,
-                    num_predict=1024,
+                    num_predict=seed_num_predict,
                     response_format="json",
                 )
                 total_tokens += seed_resp.total_tokens
                 if seed_resp.tokens_per_sec > 0:
                     tok_samples.append(seed_resp.tokens_per_sec)
                 seed_pairs = parse_seed_specs(seed_resp.content)
-                if seed_pairs:
-                    seed_cache[cache_key] = list(seed_pairs)
+                # Cache even empty results so shared harnesses (e.g. fuzz_disas_ext.c)
+                # are not re-queried repeatedly during the same task run.
+                seed_cache[cache_key] = list(seed_pairs)
+                finish_note = (
+                    f", finish_reason={seed_resp.finish_reason}"
+                    if seed_resp.finish_reason and not seed_resp.content.strip()
+                    else ""
+                )
                 _emit(
                     log_fn,
                     f"[Stage 1] LLM generated {len(seed_pairs)} seed(s) "
                     f"({seed_resp.total_tokens} tok, {seed_resp.tokens_per_sec:.1f} tok/s, "
-                    f"content_len={len(seed_resp.content)}, thinking_len={len(seed_resp.thinking)})",
+                    f"content_len={len(seed_resp.content)}, thinking_len={len(seed_resp.thinking)}{finish_note})",
                 )
                 trace.append(
                     TraceEvent(
@@ -763,12 +772,13 @@ def run_discovery(
             fuzz_cmd = (
                 f"DICT_ARG=''; if [ -f {shlex.quote(dict_path)} ]; then "
                 f"DICT_ARG=\"-dict={dict_path}\"; fi; "
-                f"{q_fuzz} {q_corpus} "
+                f"timeout -k 3 {slice_sec + 8} {q_fuzz} {q_corpus} "
                 f"-artifact_prefix={artifacts_dir}/ "
                 f"-max_total_time={slice_sec} "
+                "-fork=1 -ignore_crashes=1 "
                 "-print_final_stats=1 -rss_limit_mb=2048 $DICT_ARG"
             )
-            fuzz_res = container.exec(fuzz_cmd, timeout_sec=slice_sec + 30)
+            fuzz_res = container.exec(fuzz_cmd, timeout_sec=slice_sec + 25)
 
         consumed = fuzz_res.duration_sec if fuzz_res.duration_sec > 0 else float(slice_sec)
         fuzz_budget_remaining = max(0.0, fuzz_budget_remaining - consumed)
@@ -818,7 +828,7 @@ def run_discovery(
         ).strip()
 
         last_ignore_reason = "non-reproducible"
-        for artifact_name in candidates[:5]:
+        for artifact_name in candidates[:20]:
             artifact_container_path = f"{artifacts_dir}/{artifact_name}"
             replay_res = container.exec(
                 f"{shlex.quote(fuzz_binary)} {shlex.quote(artifact_container_path)}",
@@ -909,7 +919,8 @@ def run_discovery(
             )
 
         errors.append(
-            f"{posixpath.basename(fuzz_binary)}: ignored {', '.join(candidates[:5])} ({last_ignore_reason})"
+            f"{posixpath.basename(fuzz_binary)}: ignored {', '.join(candidates[:5])}"
+            f"{f' (+{len(candidates) - 5} more)' if len(candidates) > 5 else ''} ({last_ignore_reason})"
         )
 
     return DiscoveryResult(

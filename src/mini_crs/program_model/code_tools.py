@@ -157,11 +157,16 @@ EDIT_FILE_SCHEMA: dict[str, Any] = {
 }
 
 
-def _truncate_output(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
+def truncate_text(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
+    """Bound text while preserving a concise indication of omitted characters."""
     cleaned = text.strip()
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[:limit] + f"\n... [truncated {len(cleaned) - limit} chars]"
+
+
+def _truncate_output(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
+    return truncate_text(text, limit)
 
 
 def resolve_safe_src_path(path: str | None, source_root: str = "/src") -> str:
