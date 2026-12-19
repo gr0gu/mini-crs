@@ -23,7 +23,7 @@ from mini_crs.config import (
 )
 from mini_crs.db import TelemetryDB
 from mini_crs.llm import GeminiClient, OllamaClient, OllamaError
-from mini_crs.pipeline import run_benchmark, run_sweep
+from mini_crs.pipeline import format_duration, run_benchmark, run_sweep
 from mini_crs.sandbox import DockerRunner, DockerSandboxError
 
 app = typer.Typer(
@@ -577,7 +577,7 @@ def run_cmd(
             str(item.retry_count),
             str(item.total_tokens),
             f"{item.avg_tokens_per_sec:.2f}",
-            f"{total_dur:.2f}",
+            format_duration(total_dur),
         )
 
     console.print(table)
@@ -767,7 +767,7 @@ def sweep_cmd(
             f"{s2_pass}/{len(run_item.tasks)}",
             f"{s3_pass}/{len(run_item.tasks)}",
             f"{avg_retries:.2f}",
-            f"{avg_dur:.2f}",
+            format_duration(avg_dur),
             f"{avg_tok:.2f}",
         )
 

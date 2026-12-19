@@ -75,6 +75,19 @@ def sanitize_task_dir(task_id: str) -> str:
     return cleaned or "task"
 
 
+def format_duration(seconds: float) -> str:
+    """Format a duration for concise CLI and telemetry output."""
+    value = max(0.0, float(seconds))
+    if value < 60:
+        return f"{value:.2f}s"
+    if value < 3600:
+        minutes, remainder = divmod(value, 60)
+        return f"{int(minutes)}m {remainder:.1f}s"
+    hours, remainder = divmod(value, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{int(hours)}h {int(minutes)}m {seconds:.1f}s"
+
+
 def resolve_effective_source_dir(
     container: ManagedContainer,
     configured_source_dir: str,
