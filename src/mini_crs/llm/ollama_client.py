@@ -71,6 +71,18 @@ class ModelAvailability(BaseModel):
     size_bytes: int | None = None
 
 
+def mask_secret(secret: str, visible_chars: int = 4) -> str:
+    """Mask a secret while retaining a small suffix for quick identification."""
+    cleaned = (secret or "").strip()
+    if not cleaned:
+        return ""
+    if visible_chars <= 0:
+        return "*" * len(cleaned)
+    if len(cleaned) <= visible_chars:
+        return "*" * len(cleaned)
+    return "*" * (len(cleaned) - visible_chars) + cleaned[-visible_chars:]
+
+
 def strip_thinking_tags(text: str, native_thinking: str = "") -> tuple[str, str]:
     """Strip Qwen3/Gemma4/generic thinking blocks while preserving raw reasoning."""
     extracted: list[str] = []
