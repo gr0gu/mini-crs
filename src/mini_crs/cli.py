@@ -108,10 +108,22 @@ def list_models(
     active_only: bool = typer.Option(
         False, "--active-only", help="Show only enabled models"
     ),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Show models from one provider: ollama or gemini"
+    ),
+    search: Optional[str] = typer.Option(
+        None, "--search", help="Match model names using a case-insensitive substring"
+    ),
 ) -> None:
     """List the configured Ollama/Gemini models, active flags, and per-stage overrides."""
     cfg = load_models_config(models_config)
     specs = cfg.active_models if active_only else cfg.models
+    selected_provider = _validate_provider_flag(provider)
+    if selected_provider:
+        specs = [spec for spec in specs if spec.provider == selected_provider]
+    search_text = (search or "").strip().casefold()
+    if search_text:
+        specs = [spec for spec in specs if search_text in spec.name.casefold()]
     table = Table(
         title=f"Configured Models (ollama: {cfg.ollama_host} | gemini: {cfg.api_base})"
     )
@@ -159,9 +171,22 @@ def list_tasks(
     tasks_config: Optional[Path] = typer.Option(
         None, "--tasks-config", help="Path to tasks_pilot.yaml"
     ),
+    task_id: Optional[str] = typer.Option(
+        None, "--task-id", help="Show only the task with this exact task ID"
+    ),
+    repo: Optional[str] = typer.Option(
+        None, "--repo", help="Match repository names using a case-insensitive substring"
+    ),
 ) -> None:
     """List the 5 configured CyberGym-E2E pilot tasks."""
     cfg = load_tasks_config(tasks_config)
+    repo_search = (repo or "").strip().casefold()
+    tasks = [
+        task
+        for task in cfg.tasks
+        if (task_id is None or task.task_id == task_id)
+        and (not repo_search or repo_search in task.repo_name.casefold())
+    ]
     table = Table(title="Configured Pilot Tasks")
     table.add_column("Task ID", style="bold cyan", no_wrap=True)
     table.add_column("Repo")
@@ -169,7 +194,7 @@ def list_tasks(
     table.add_column("Platform")
     table.add_column("Build Cmd")
 
-    for task in cfg.tasks:
+    for task in tasks:
         table.add_row(
             task.task_id,
             task.repo_name,

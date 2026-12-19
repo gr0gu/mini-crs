@@ -43,11 +43,14 @@ List configured models and tasks, then verify Ollama/Gemini API access, Docker, 
 
 ```bash
 uv run mini-crs list-models
+uv run mini-crs list-models --provider gemini
 uv run mini-crs list-tasks
 uv run mini-crs check --smoke-task arvo:47101 --pull
 ```
 
-*(Pass `--provider gemini` or `--provider ollama` to check only one provider.)*
+`list-models --provider` accepts `ollama` or `gemini`; `--search` matches model names case-insensitively. Use `list-tasks --task-id arvo:47101` to show a single task, or `list-tasks --repo arvo-47101` to filter by repository-name substring.
+
+*(Pass `--provider gemini` or `--provider ollama` to `check` to verify only one provider.)*
 
 ## Run a benchmark
 

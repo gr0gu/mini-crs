@@ -112,9 +112,29 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
     assert res_active.exit_code == 0
     assert "gemini-4-helium" in res_active.stdout
 
+    res_gemini = runner.invoke(app, ["list-models", "--provider", "gemini"])
+    assert res_gemini.exit_code == 0
+    assert "gemini-4-helium" in res_gemini.stdout
+    assert "gemma4:12b-mlx" not in res_gemini.stdout
+
+    res_model_search = runner.invoke(app, ["list-models", "--search", "GEMINI"])
+    assert res_model_search.exit_code == 0
+    assert "gemini-4-helium" in res_model_search.stdout
+    assert "gemma4:12b-mlx" not in res_model_search.stdout
+
     res_tasks = runner.invoke(app, ["list-tasks"])
     assert res_tasks.exit_code == 0
     assert "arvo:47101" in res_tasks.stdout
+
+    res_task_id = runner.invoke(app, ["list-tasks", "--task-id", "arvo:47101"])
+    assert res_task_id.exit_code == 0
+    assert "arvo:47101" in res_task_id.stdout
+    assert "arvo:3938" not in res_task_id.stdout
+
+    res_repo_search = runner.invoke(app, ["list-tasks", "--repo", "ARVO-47101"])
+    assert res_repo_search.exit_code == 0
+    assert "arvo:47101" in res_repo_search.stdout
+    assert "arvo:3938" not in res_repo_search.stdout
 
     res_init = runner.invoke(app, ["init-db", "--db-path", str(db_file)])
     assert res_init.exit_code == 0
