@@ -8,9 +8,23 @@ import pytest
 from typer.testing import CliRunner
 
 from mini_crs.cli import app
-from mini_crs.config import StageModelsConfig, load_models_config, load_tasks_config
+from mini_crs.config import (
+    StageModelsConfig,
+    load_models_config,
+    load_tasks_config,
+    read_bool_env,
+)
 
 runner = CliRunner()
+
+
+def test_read_bool_env_accepts_common_boolean_spellings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MINI_CRS_TEST_FLAG", "yes")
+    assert read_bool_env("MINI_CRS_TEST_FLAG") is True
+    monkeypatch.setenv("MINI_CRS_TEST_FLAG", "0")
+    assert read_bool_env("MINI_CRS_TEST_FLAG") is False
+    monkeypatch.delenv("MINI_CRS_TEST_FLAG")
+    assert read_bool_env("MINI_CRS_TEST_FLAG", default=True) is True
 
 
 def test_models_yaml_active_and_staged_matrix() -> None:

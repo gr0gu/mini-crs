@@ -18,6 +18,14 @@ def _normalize_model_tag(name: str) -> str:
     return f"{cleaned}:latest" if ":" not in cleaned else cleaned
 
 
+def read_bool_env(name: str, default: bool = False) -> bool:
+    """Read a boolean environment variable with common on/off spellings."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 class SafetySetting(BaseModel):
     """Gemini API safety setting entry (`category` + `threshold`)."""
 
