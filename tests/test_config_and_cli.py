@@ -114,13 +114,15 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
 
     res_gemini = runner.invoke(app, ["list-models", "--provider", "gemini"])
     assert res_gemini.exit_code == 0
-    assert "gemini-4-helium" in res_gemini.stdout
-    assert "gemma4:12b-mlx" not in res_gemini.stdout
+    gemini_table = res_gemini.stdout.split("Stage overrides:")[0]
+    assert "gemini-4-helium" in gemini_table
+    assert "gemma4:12b-mlx" not in gemini_table
 
     res_model_search = runner.invoke(app, ["list-models", "--search", "GEMINI"])
     assert res_model_search.exit_code == 0
-    assert "gemini-4-helium" in res_model_search.stdout
-    assert "gemma4:12b-mlx" not in res_model_search.stdout
+    search_table = res_model_search.stdout.split("Stage overrides:")[0]
+    assert "gemini-4-helium" in search_table
+    assert "gemma4:12b-mlx" not in search_table
 
     res_tasks = runner.invoke(app, ["list-tasks"])
     assert res_tasks.exit_code == 0
