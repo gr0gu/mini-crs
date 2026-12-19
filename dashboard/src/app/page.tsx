@@ -101,21 +101,42 @@ export default function DashboardPage() {
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
             <Terminal className="h-4 w-4 text-zinc-700 dark:text-zinc-300" />
             <h1 className="text-sm font-semibold tracking-tight text-zinc-950 dark:text-zinc-50 sm:text-base">
-              Mini-CRS // CyberGym-E2E Local Benchmark
+              Mini-CRS // CyberGym-E2E Benchmark
             </h1>
             <Badge variant="outline">gr0gu/mini-crs</Badge>
-            <Badge variant={data?.ollamaConnected ? "success" : "warning"} className="gap-1.5">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  data?.ollamaConnected ? "bg-emerald-500" : "bg-amber-500"
-                }`}
-              />
-              <span>
-                {data?.ollamaConnected
-                  ? `Connected: ${data.ollamaHost.replace(/^https?:\/\//, "")}`
-                  : `Offline: ${(data?.ollamaHost || "localhost:11434").replace(/^https?:\/\//, "")}`}
-              </span>
-            </Badge>
+            {data?.activeProviders.includes("gemini") && (
+              <Badge
+                variant={data.geminiConnected ? "success" : "warning"}
+                className="gap-1.5"
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    data.geminiConnected ? "bg-emerald-500" : "bg-amber-500"
+                  }`}
+                />
+                <span>
+                  {data.geminiConnected
+                    ? "Gemini API: Connected"
+                    : data.geminiConfigured
+                      ? "Gemini API: Unreachable"
+                      : "Gemini API: No Key"}
+                </span>
+              </Badge>
+            )}
+            {(!data || data.activeProviders.length === 0 || data.activeProviders.includes("ollama")) && (
+              <Badge variant={data?.ollamaConnected ? "success" : "warning"} className="gap-1.5">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    data?.ollamaConnected ? "bg-emerald-500" : "bg-amber-500"
+                  }`}
+                />
+                <span>
+                  {data?.ollamaConnected
+                    ? `Ollama: ${data.ollamaHost.replace(/^https?:\/\//, "")}`
+                    : `Ollama Offline: ${(data?.ollamaHost || "localhost:11434").replace(/^https?:\/\//, "")}`}
+                </span>
+              </Badge>
+            )}
           </div>
 
           <div className="flex items-center gap-2">

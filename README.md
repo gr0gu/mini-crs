@@ -6,7 +6,7 @@ Mini-CRS is a Python CLI that runs CyberGym-E2E / ARVO C/C++ benchmark tasks in 
 
 - Python 3.12 or later and [uv](https://docs.astral.sh/uv/)
 - Docker Desktop with WSL 2 and `linux/amd64` container support on Windows; Docker must be running
-- A Gemini API key with access to the configured model (`gemini-4-hydrogen`)
+- A Gemini API key with access to the configured model (`gemini-4-helium`)
 - Node.js and npm for the optional dashboard
 
 Docker benchmark containers can use significant CPU and memory.
@@ -40,7 +40,7 @@ uv run mini-crs check --smoke-task arvo:47101 --pull
 Run one task (the recommended first run):
 
 ```powershell
-uv run mini-crs run --model gemini-4-hydrogen --task arvo:47101 --pull
+uv run mini-crs run --model gemini-4-helium --task arvo:47101 --pull
 ```
 
 Omit `--task arvo:47101` to run all configured pilot tasks. Results are saved in `data/runs.db` and run artifacts in `workspaces/`. Gemini may refuse individual requests under its safety policies; if that happens, the affected stage may not complete.

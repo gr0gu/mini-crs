@@ -340,6 +340,7 @@ def test_cli_run_executes_pipeline(tmp_path: Path, monkeypatch: Any) -> None:
             self._inner.close()
 
     monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
+    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllama)
     monkeypatch.setattr("mini_crs.cli.GeminiClient", _MockOllama)
 
     db_path = tmp_path / "cli.db"
@@ -348,7 +349,7 @@ def test_cli_run_executes_pipeline(tmp_path: Path, monkeypatch: Any) -> None:
         [
             "run",
             "--model",
-            "gemini-4-hydrogen",
+            "gemini-4-helium",
             "--task",
             "arvo:47101",
             "--db-path",
@@ -408,7 +409,7 @@ def test_run_sweep_unloads_models_and_prunes_containers(tmp_path: Path, monkeypa
                 200,
                 json={
                     "models": [
-                        {"name": "gemini-4-hydrogen"},
+                        {"name": "gemini-4-helium"},
                         {"name": "gemma4:12b-mlx"},
                         {"name": "xploiter/the-xploiter:latest"},
                     ]
@@ -472,6 +473,7 @@ def test_run_sweep_unloads_models_and_prunes_containers(tmp_path: Path, monkeypa
             self._inner.close()
 
     monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
+    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllamaSweep)
     monkeypatch.setattr("mini_crs.cli.GeminiClient", _MockOllamaSweep)
 
     cli_res = runner.invoke(
@@ -500,7 +502,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
                 200,
                 json={
                     "models": [
-                        {"name": "gemini-4-hydrogen"},
+                        {"name": "gemini-4-helium"},
                         {"name": "gemma4:12b-mlx"},
                         {"name": "xploiter/the-xploiter:latest"},
                     ]
@@ -541,6 +543,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
             self._inner.close()
 
     monkeypatch.setattr("mini_crs.cli.DockerRunner", lambda: fake_docker)
+    monkeypatch.setattr("mini_crs.cli.OllamaClient", _MockOllama)
     monkeypatch.setattr("mini_crs.cli.GeminiClient", _MockOllama)
 
     runner = CliRunner()
@@ -549,7 +552,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         [
             "run",
             "--model",
-            "gemini-4-hydrogen",
+            "gemini-4-helium",
             "--task",
             "arvo:47101",
             "--no-think",
@@ -561,7 +564,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         ],
     )
     assert res_no_think.exit_code == 0, res_no_think.output
-    assert chat_bodies[0]["model"] == "gemini-4-hydrogen"
+    assert chat_bodies[0]["model"] == "gemini-4-helium"
     assert chat_bodies[0]["think"] is False
 
     chat_bodies.clear()
@@ -570,7 +573,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         [
             "run",
             "--model",
-            "gemini-4-hydrogen",
+            "gemini-4-helium",
             "--task",
             "arvo:47101",
             "--think",
@@ -582,7 +585,7 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         ],
     )
     assert res_think_run.exit_code == 0, res_think_run.output
-    assert chat_bodies[0]["model"] == "gemini-4-hydrogen"
+    assert chat_bodies[0]["model"] == "gemini-4-helium"
     assert chat_bodies[0]["think"] is True
 
     chat_bodies.clear()
@@ -601,8 +604,12 @@ def test_cli_think_and_no_think_overrides(tmp_path: Path, monkeypatch: Any) -> N
         ],
     )
     assert res_sweep_think.exit_code == 0, res_sweep_think.output
-    gemini_calls = [b for b in chat_bodies if b["model"] == "gemini-4-hydrogen"]
+    gemini_calls = [b for b in chat_bodies if b["model"] == "gemini-4-helium"]
+    gemma_calls = [b for b in chat_bodies if b["model"] == "gemma4:12b-mlx"]
+    xploiter_calls = [b for b in chat_bodies if b["model"] == "xploiter/the-xploiter:latest"]
     assert gemini_calls and gemini_calls[0]["think"] is True
+    assert gemma_calls and gemma_calls[0]["think"] is True
+    assert xploiter_calls and "think" not in xploiter_calls[0]
 
 
 def test_recount_patch_hunks_repairs_malformed_counts_in_apply() -> None:
@@ -651,3 +658,45 @@ def test_recount_patch_hunks_repairs_malformed_counts_in_apply() -> None:
     )
     assert ok is True
     assert "Applied via" in msg
+
+
+def test_verifier_sets_build_timeout_failure_stage(tmp_path: Path) -> None:
+    poc = tmp_path / "poc.bin"
+    poc.write_bytes(b"boom")
+
+    class _TimeoutBuildContainer:
+        def copy_bytes_to(self, path: str, data: bytes, mode: int = 0o644) -> None:
+            del path, data, mode
+
+        def exec(
+            self,
+            command: str | list[str],
+            workdir: str | None = None,
+            env: dict[str, str] | None = None,
+            timeout_sec: int = 120,
+        ) -> ExecResult:
+            del workdir, env, timeout_sec
+            cmd = command if isinstance(command, str) else " ".join(command)
+            if "find /src" in cmd:
+                return ExecResult(exit_code=0, stdout="/src/.git\n")
+            if "arvo compile" in cmd:
+                return ExecResult(exit_code=124, timed_out=True, stderr="timeout")
+            return ExecResult(exit_code=0)
+
+    task = TaskSpec(
+        task_id="arvo:47101",
+        repo_name="binutils",
+        docker_image="n132/arvo:47101-vul",
+        build_timeout_sec=900,
+    )
+    res = verify_patch(
+        container=_TimeoutBuildContainer(),  # type: ignore[arg-type]
+        task=task,
+        patch_diff=SAMPLE_PATCH,
+        fuzz_binary="/out/fuzz_readelf",
+        poc_host_path=poc,
+        source_dir="/src",
+    )
+    assert res.build_succeeded is False
+    assert res.failure_stage == "build_timeout"
+    assert "timed out after 900s" in res.feedback

@@ -265,11 +265,17 @@ def verify_patch(
             trace=trace,
         )
 
-    # Rebuild target in container's default WORKDIR (OSS-Fuzz/ARVO sets WORKDIR to project root)
+    # Rebuild target in container's default WORKDIR (OSS-Fuzz/ARVO sets WORKDIR to project root).
+    # Set bounded parallel MAKEFLAGS so large single-threaded `make` build.sh scripts finish quickly.
     if log_fn is not None:
         log_fn(f"[Stage 3] Rebuilding via `{task.build_cmd}`...")
+    parallel_build_cmd = (
+        'JOBS=$(nproc 2>/dev/null || echo 1); '
+        'if [ "$JOBS" -gt 8 ]; then JOBS=8; fi; '
+        f'MAKEFLAGS="${{MAKEFLAGS:--j$JOBS}}" {task.build_cmd}'
+    )
     build_res = container.exec(
-        task.build_cmd,
+        parallel_build_cmd,
         timeout_sec=task.build_timeout_sec,
     )
     build_combined = "\n".join(p for p in (build_res.stdout, build_res.stderr) if p.strip())
@@ -292,12 +298,20 @@ def verify_patch(
         )
     )
     if build_res.timed_out or build_res.exit_code != 0:
+        is_timeout = bool(build_res.timed_out)
+        stage_label = "build_timeout" if is_timeout else "build"
+        msg = (
+            f"Build command `{task.build_cmd}` timed out after {task.build_timeout_sec}s "
+            f"(exit={build_res.exit_code}):\n{_tail(build_combined)}"
+            if is_timeout
+            else f"Build command `{task.build_cmd}` failed (exit={build_res.exit_code}):\n{_tail(build_combined)}"
+        )
         return VerificationResult(
             patch_applied=True,
             build_succeeded=False,
             duration_sec=round(time.monotonic() - start, 3),
-            failure_stage="build",
-            feedback=f"Build command `{task.build_cmd}` failed (exit={build_res.exit_code}):\n{_tail(build_combined)}",
+            failure_stage=stage_label,
+            feedback=msg,
             trace=trace,
         )
 

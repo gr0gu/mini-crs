@@ -18,19 +18,28 @@ def _normalize_model_tag(name: str) -> str:
     return f"{cleaned}:latest" if ":" not in cleaned else cleaned
 
 
+class SafetySetting(BaseModel):
+    """Gemini API safety setting entry (`category` + `threshold`)."""
+
+    category: str
+    threshold: str
+
+
 class ModelSpec(BaseModel):
     """Configuration for a single benchmarked LLM model."""
 
     name: str
     enabled: bool = True
+    provider: Literal["ollama", "gemini"] = "ollama"
     arch_label: str
-    runtime: Literal["MLX", "GGUF"] | str
+    runtime: Literal["MLX", "GGUF", "API"] | str
     num_ctx: int = Field(gt=0)
     num_predict: int = Field(default=4096, gt=0)
     supports_native_tools: bool = True
-    thinking_format: Literal["none", "qwen3", "gemma4"] | str = "none"
+    thinking_format: Literal["none", "qwen3", "gemma4", "gemini4"] | str = "none"
     think: bool | None = None
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    safety_settings: list[SafetySetting] | None = None
     notes: str = ""
 
 
@@ -45,8 +54,10 @@ class StageModelsConfig(BaseModel):
 class ModelsConfig(BaseModel):
     """Top-level configuration loaded from config/models.yaml."""
 
+    ollama_host: str = "http://localhost:11434"
     api_base: str = "https://generativelanguage.googleapis.com/v1beta"
     default_timeout_sec: int = Field(default=120, gt=0)
+    gemini_safety_settings: list[SafetySetting] = Field(default_factory=list)
     stage_models: StageModelsConfig = Field(default_factory=StageModelsConfig)
     models: list[ModelSpec] = Field(default_factory=list)
 
@@ -94,7 +105,7 @@ class TaskSpec(BaseModel):
     build_cmd: str = "arvo compile"
     fuzz_binary: str = "auto"
     fuzz_timeout_sec: int = Field(default=120, gt=0)
-    build_timeout_sec: int = Field(default=300, gt=0)
+    build_timeout_sec: int = Field(default=900, gt=0)
     test_timeout_sec: int = Field(default=180, gt=0)
     max_retries: int = Field(default=3, ge=0, le=10)
     test_cmd: str = ""
@@ -126,6 +137,18 @@ def find_repo_root(start: Path | None = None) -> Path:
     if (module_root / "pyproject.toml").is_file():
         return module_root
     return origin
+
+
+def resolve_ollama_host(models_config: ModelsConfig, override: str | None = None) -> str:
+    """Resolve the Ollama host URL using CLI override > OLLAMA_HOST > config."""
+    if override:
+        return override.strip().rstrip("/")
+    env_host = os.environ.get("OLLAMA_HOST", "").strip()
+    if env_host:
+        if not env_host.startswith(("http://", "https://")):
+            return f"http://{env_host}".rstrip("/")
+        return env_host.rstrip("/")
+    return models_config.ollama_host.strip().rstrip("/")
 
 
 def resolve_api_base(models_config: ModelsConfig, override: str | None = None) -> str:

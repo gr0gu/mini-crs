@@ -112,6 +112,16 @@ def _apply_think_override(spec: ModelSpec, think_override: bool | None) -> Model
     return spec.model_copy(update={"think": think_override})
 
 
+def _resolve_client_for_model(
+    model: ModelSpec,
+    default_client: OllamaClient,
+    provider_clients: dict[str, OllamaClient] | None,
+) -> OllamaClient:
+    if provider_clients and model.provider in provider_clients:
+        return provider_clients[model.provider]
+    return default_client
+
+
 def run_single_task(
     *,
     db: TelemetryDB,
@@ -122,6 +132,7 @@ def run_single_task(
     ollama_client: OllamaClient,
     docker_runner: DockerRunner,
     workspaces_dir: Path,
+    provider_clients: dict[str, OllamaClient] | None = None,
     max_retries: int | None = None,
     fuzz_timeout_sec: int | None = None,
     max_patch_turns: int = 8,
@@ -152,6 +163,8 @@ def run_single_task(
         ),
         think,
     )
+    discovery_client = _resolve_client_for_model(discovery_model, ollama_client, provider_clients)
+    patcher_client = _resolve_client_for_model(patcher_model, ollama_client, provider_clients)
     effective_retries = task.max_retries if max_retries is None else max(0, int(max_retries))
     if log_fn is not None:
         log_fn(f"Starting task {task.task_id} ({task.docker_image})...")
@@ -197,7 +210,7 @@ def run_single_task(
                 container=container,
                 task=task,
                 workspace_dir=task_workspace,
-                ollama_client=ollama_client,
+                ollama_client=discovery_client,
                 model=discovery_model,
                 source_dir=effective_source,
                 fuzz_timeout_sec=fuzz_timeout_sec,
@@ -232,7 +245,7 @@ def run_single_task(
                     retry_count = attempt_idx - 1
                     patch_res = generate_patch(
                         container=container,
-                        ollama_client=ollama_client,
+                        ollama_client=patcher_client,
                         model=patcher_model,
                         task=task,
                         asan_report=disc.asan_report,
@@ -273,6 +286,15 @@ def run_single_task(
 
                     if ver_res.poc_mitigated and ver_res.tests_passed:
                         error_log = ""
+                        break
+
+                    if ver_res.failure_stage == "build_timeout":
+                        error_log = ver_res.feedback
+                        if log_fn is not None:
+                            log_fn(
+                                "[Stage 3] Stopping retries after build timeout "
+                                "(raise build_timeout_sec in tasks_pilot.yaml to allow longer builds)."
+                            )
                         break
 
                     retry_feedback = ver_res.feedback
@@ -342,6 +364,7 @@ def run_benchmark(
     ollama_client: OllamaClient,
     docker_runner: DockerRunner,
     workspaces_dir: Path | None = None,
+    provider_clients: dict[str, OllamaClient] | None = None,
     max_retries: int | None = None,
     fuzz_timeout_sec: int | None = None,
     max_patch_turns: int = 8,
@@ -354,12 +377,26 @@ def run_benchmark(
 ) -> BenchmarkRunSummary:
     """Execute the Stage 1 -> 3 pipeline across 1..N tasks for a single model."""
     primary_model = models_cfg.get_model(model_name)
-    ok, ping_info = ollama_client.ping()
-    if not ok:
-        raise OllamaError(
-            f"LLM API unavailable at {ollama_client.host}: {ping_info}. "
-            "Check the API key and configured model before running mini-crs."
-        )
+    stage_specs = [primary_model]
+    if respect_stage_overrides:
+        for stage in ("discovery", "patcher", "verifier"):
+            stage_specs.append(
+                models_cfg.resolve_stage_model(
+                    stage, primary_model.name, respect_stage_overrides=True
+                )
+            )
+    checked_clients: set[int] = set()
+    for spec in stage_specs:
+        client = _resolve_client_for_model(spec, ollama_client, provider_clients)
+        if id(client) in checked_clients:
+            continue
+        checked_clients.add(id(client))
+        ok, ping_info = client.ping()
+        if not ok:
+            raise OllamaError(
+                f"LLM provider ({spec.provider}) unavailable at {client.host}: {ping_info}. "
+                "Check the API key / Ollama server and configured model before running mini-crs."
+            )
     resolved_workspaces = (workspaces_dir or (find_repo_root() / "workspaces")).resolve()
     resolved_workspaces.mkdir(parents=True, exist_ok=True)
 
@@ -384,6 +421,7 @@ def run_benchmark(
                 ollama_client=ollama_client,
                 docker_runner=docker_runner,
                 workspaces_dir=resolved_workspaces,
+                provider_clients=provider_clients,
                 max_retries=max_retries,
                 fuzz_timeout_sec=fuzz_timeout_sec,
                 max_patch_turns=max_patch_turns,
@@ -403,16 +441,17 @@ def run_benchmark(
         raise
     finally:
         if unload_after:
-            models_to_unload = {primary_model.name}
+            models_to_unload: dict[str, ModelSpec] = {primary_model.name: primary_model}
             if respect_stage_overrides:
                 for stage in ("discovery", "patcher", "verifier"):
                     resolved = models_cfg.resolve_stage_model(
                         stage, primary_model.name, respect_stage_overrides=True
                     )
-                    models_to_unload.add(resolved.name)
-            for name in models_to_unload:
+                    models_to_unload[resolved.name] = resolved
+            for name, spec in models_to_unload.items():
+                client = _resolve_client_for_model(spec, ollama_client, provider_clients)
                 try:
-                    ollama_client.unload_model(name)
+                    client.unload_model(name)
                 except OllamaError:
                     pass
 
@@ -438,6 +477,7 @@ def run_sweep(
     all_models: bool = False,
     skip_missing_models: bool = False,
     workspaces_dir: Path | None = None,
+    provider_clients: dict[str, OllamaClient] | None = None,
     max_retries: int | None = None,
     fuzz_timeout_sec: int | None = None,
     max_patch_turns: int = 8,
@@ -448,13 +488,6 @@ def run_sweep(
     log_fn: Callable[[str], None] | None = None,
 ) -> SweepSummary:
     """Run pilot tasks sequentially across selected models with keep_alive=0 unloading & pruning."""
-    ok, ping_info = ollama_client.ping()
-    if not ok:
-        raise OllamaError(
-            f"LLM API unavailable at {ollama_client.host}: {ping_info}. "
-            "Check the API key and configured model before running mini-crs sweep."
-        )
-
     if model_names:
         target_specs: list[ModelSpec] = [models_cfg.get_model(name) for name in model_names]
     elif all_models:
@@ -465,7 +498,28 @@ def run_sweep(
     if not target_specs:
         raise ValueError("No models selected for sweep (check enabled flags in config/models.yaml).")
 
-    availability = ollama_client.check_models(target_specs)
+    checked_clients: set[int] = set()
+    for spec in target_specs:
+        client = _resolve_client_for_model(spec, ollama_client, provider_clients)
+        if id(client) in checked_clients:
+            continue
+        checked_clients.add(id(client))
+        ok, ping_info = client.ping()
+        if not ok:
+            raise OllamaError(
+                f"LLM provider ({spec.provider}) unavailable at {client.host}: {ping_info}. "
+                "Check the API key / Ollama server before running mini-crs sweep."
+            )
+
+    specs_by_client: dict[int, tuple[OllamaClient, list[ModelSpec]]] = {}
+    for spec in target_specs:
+        client = _resolve_client_for_model(spec, ollama_client, provider_clients)
+        bucket = specs_by_client.setdefault(id(client), (client, []))
+        bucket[1].append(spec)
+
+    availability = []
+    for client, bucket_specs in specs_by_client.values():
+        availability.extend(client.check_models(bucket_specs))
     missing = [item.name for item in availability if not item.available]
     if missing:
         if skip_missing_models:
@@ -495,9 +549,10 @@ def run_sweep(
             tasks=tasks,
             model_name=spec.name,
             db=db,
-            ollama_client=ollama_client,
+            ollama_client=_resolve_client_for_model(spec, ollama_client, provider_clients),
             docker_runner=docker_runner,
             workspaces_dir=resolved_workspaces,
+            provider_clients=provider_clients,
             max_retries=max_retries,
             fuzz_timeout_sec=fuzz_timeout_sec,
             max_patch_turns=max_patch_turns,
