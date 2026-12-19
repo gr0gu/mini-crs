@@ -171,9 +171,13 @@ def list_tasks(
     tasks_config: Optional[Path] = typer.Option(
         None, "--tasks-config", help="Path to tasks_pilot.yaml"
     ),
+    task_id: Optional[str] = typer.Option(
+        None, "--task-id", help="Show only the task with this exact task ID"
+    ),
 ) -> None:
     """List the 5 configured CyberGym-E2E pilot tasks."""
     cfg = load_tasks_config(tasks_config)
+    tasks = [task for task in cfg.tasks if task_id is None or task.task_id == task_id]
     table = Table(title="Configured Pilot Tasks")
     table.add_column("Task ID", style="bold cyan", no_wrap=True)
     table.add_column("Repo")
@@ -181,7 +185,7 @@ def list_tasks(
     table.add_column("Platform")
     table.add_column("Build Cmd")
 
-    for task in cfg.tasks:
+    for task in tasks:
         table.add_row(
             task.task_id,
             task.repo_name,

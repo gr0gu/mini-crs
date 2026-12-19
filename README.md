@@ -39,6 +39,8 @@ uv run mini-crs check --smoke-task arvo:47101 --pull
 `list-models --provider` accepts `ollama` or `gemini`; `--search` matches model
 names case-insensitively. Without either filter, all configured models are shown.
 
+Use `list-tasks --task-id arvo:47101` to display a single configured task.
+
 ## Run a benchmark
 
 Run one task (the recommended first run):
