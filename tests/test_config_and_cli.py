@@ -131,6 +131,11 @@ def test_cli_commands_work_offline(tmp_path: Path) -> None:
     assert "arvo:47101" in res_task_id.stdout
     assert "arvo:3938" not in res_task_id.stdout
 
+    res_repo_search = runner.invoke(app, ["list-tasks", "--repo", "ARVO-47101"])
+    assert res_repo_search.exit_code == 0
+    assert "arvo:47101" in res_repo_search.stdout
+    assert "arvo:3938" not in res_repo_search.stdout
+
     res_init = runner.invoke(app, ["init-db", "--db-path", str(db_file)])
     assert res_init.exit_code == 0
     assert db_file.exists()

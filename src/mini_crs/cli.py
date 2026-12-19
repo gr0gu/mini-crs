@@ -174,10 +174,19 @@ def list_tasks(
     task_id: Optional[str] = typer.Option(
         None, "--task-id", help="Show only the task with this exact task ID"
     ),
+    repo: Optional[str] = typer.Option(
+        None, "--repo", help="Match repository names using a case-insensitive substring"
+    ),
 ) -> None:
     """List the 5 configured CyberGym-E2E pilot tasks."""
     cfg = load_tasks_config(tasks_config)
-    tasks = [task for task in cfg.tasks if task_id is None or task.task_id == task_id]
+    repo_search = (repo or "").strip().casefold()
+    tasks = [
+        task
+        for task in cfg.tasks
+        if (task_id is None or task.task_id == task_id)
+        and (not repo_search or repo_search in task.repo_name.casefold())
+    ]
     table = Table(title="Configured Pilot Tasks")
     table.add_column("Task ID", style="bold cyan", no_wrap=True)
     table.add_column("Repo")
